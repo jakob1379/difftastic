@@ -49,6 +49,11 @@ OPTIONS
 
 : The number of contextual lines to show around changed lines.
 
+**\-\-detect-moves** _on/off_
+
+: Detect and highlight code that has been moved within a file, including moved blocks with inner
+  edits. Defaults to `on`. Can also be set via the `DFT_DETECT_MOVES` environment variable.
+
 **\-\-display** _MODE_
 
 : Display mode for showing results.

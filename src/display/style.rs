@@ -7,6 +7,7 @@ use owo_colors::{OwoColorize, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::constants::Side;
+use crate::diff::moves::MoveGroup;
 use crate::hash::DftHashMap;
 use crate::lines::{byte_len, split_on_newlines};
 use crate::options::DisplayOptions;
@@ -361,6 +362,70 @@ fn merge_adjacent(items: &[(SingleLineSpan, Style)]) -> Vec<(SingleLineSpan, Sty
     merged
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineNumberStyle {
+    Unchanged,
+    Novel,
+    Moved,
+}
+
+pub(crate) fn moved_style(style: Style, background: BackgroundColor) -> Style {
+    if background.is_dark() {
+        style.bright_cyan()
+    } else {
+        style.cyan()
+    }
+}
+
+pub(crate) fn format_move_banner(side: Side, group: &MoveGroup) -> String {
+    let edited_suffix = if group.has_edits { ", edited" } else { "" };
+    let (arrow, direction, start, end) = match side {
+        Side::Left => ("↷", "to", group.rhs_start, group.rhs_end),
+        Side::Right => ("↶", "from", group.lhs_start, group.lhs_end),
+    };
+    let (start, end) = (start.0 + 1, end.0 + 1);
+    if start == end {
+        format!(
+            "{arrow} moved {direction} line {start}{edited_suffix} (#{})",
+            group.id
+        )
+    } else {
+        format!(
+            "{arrow} moved {direction} lines {start}-{end}{edited_suffix} (#{})",
+            group.id
+        )
+    }
+}
+
+pub(crate) fn style_move_banner(text: &str, display_options: &DisplayOptions) -> String {
+    if display_options.use_color {
+        let style = moved_style(Style::new(), display_options.background_color).italic();
+        text.style(style).to_string()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Classify each line that has moved or novel tokens for line-number coloring.
+pub(crate) fn line_number_styles(mps: &[MatchedPos]) -> DftHashMap<LineNumber, LineNumberStyle> {
+    let mut result: DftHashMap<LineNumber, LineNumberStyle> = DftHashMap::default();
+    for mp in mps {
+        let line = mp.pos.line;
+        match mp.kind {
+            MatchKind::Moved { .. } => {
+                result.entry(line).or_insert(LineNumberStyle::Moved);
+            }
+            MatchKind::Novel { .. }
+            | MatchKind::NovelWord { .. }
+            | MatchKind::UnchangedPartOfNovelItem { .. } => {
+                result.insert(line, LineNumberStyle::Novel);
+            }
+            MatchKind::UnchangedToken { .. } | MatchKind::Ignored { .. } => {}
+        }
+    }
+    result
+}
+
 pub(crate) fn color_positions(
     side: Side,
     background: BackgroundColor,
@@ -432,6 +497,12 @@ pub(crate) fn color_positions(
             }
             MatchKind::UnchangedPartOfNovelItem { highlight, .. } => {
                 style = novel_style(style, side, background);
+                if syntax_highlight && matches!(highlight, TokenKind::Atom(AtomKind::Comment)) {
+                    style = style.italic();
+                }
+            }
+            MatchKind::Moved { highlight, .. } => {
+                style = moved_style(style, background);
                 if syntax_highlight && matches!(highlight, TokenKind::Atom(AtomKind::Comment)) {
                     style = style.italic();
                 }
@@ -508,32 +579,48 @@ pub(crate) fn print_error(s: &str, use_color: bool) {
     eprintln!("{}{}", prefix, s);
 }
 
+pub(crate) fn apply_line_number_style(
+    s: &str,
+    line_style: LineNumberStyle,
+    side: Side,
+    display_options: &DisplayOptions,
+) -> String {
+    if display_options.use_color {
+        // The goal here is to choose a style for line numbers that is
+        // visually distinct from content.
+        let style = match line_style {
+            LineNumberStyle::Unchanged => {
+                // For unchanged lines, dim the line numbers so it's
+                // clearly separate from the content.
+                Style::new().dimmed()
+            }
+            LineNumberStyle::Novel => {
+                // For changed lines, show the line number as red/green
+                // and bold. This works well for syntactic diffs, where
+                // most content is not bold.
+                novel_style(Style::new(), side, display_options.background_color).bold()
+            }
+            LineNumberStyle::Moved => moved_style(Style::new(), display_options.background_color),
+        };
+
+        s.style(style).to_string()
+    } else {
+        s.to_owned()
+    }
+}
+
 pub(crate) fn apply_line_number_color(
     s: &str,
     is_novel: bool,
     side: Side,
     display_options: &DisplayOptions,
 ) -> String {
-    if display_options.use_color {
-        let mut style = Style::new();
-
-        // The goal here is to choose a style for line numbers that is
-        // visually distinct from content.
-        if is_novel {
-            // For changed lines, show the line number as red/green
-            // and bold. This works well for syntactic diffs, where
-            // most content is not bold.
-            style = novel_style(style, side, display_options.background_color).bold();
-        } else {
-            // For unchanged lines, dim the line numbers so it's
-            // clearly separate from the content.
-            style = style.dimmed()
-        }
-
-        s.style(style).to_string()
+    let line_style = if is_novel {
+        LineNumberStyle::Novel
     } else {
-        s.to_owned()
-    }
+        LineNumberStyle::Unchanged
+    };
+    apply_line_number_style(s, line_style, side, display_options)
 }
 
 pub(crate) fn header(
@@ -726,5 +813,98 @@ mod tests {
             Side::Left,
         );
         assert_eq!(res, vec!["foobar", "      "])
+    }
+
+    #[test]
+    fn test_color_positions_moved() {
+        let span = |start_col, end_col| SingleLineSpan {
+            line: 0.into(),
+            start_col,
+            end_col,
+        };
+        let mps = vec![
+            MatchedPos {
+                kind: MatchKind::Moved {
+                    highlight: TokenKind::Atom(AtomKind::Normal),
+                    move_id: 1,
+                },
+                pos: span(0, 3),
+            },
+            MatchedPos {
+                kind: MatchKind::Moved {
+                    highlight: TokenKind::Atom(AtomKind::Comment),
+                    move_id: 1,
+                },
+                pos: span(4, 10),
+            },
+        ];
+
+        let dark = color_positions(
+            Side::Left,
+            BackgroundColor::Dark,
+            true,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(dark.len(), 2);
+        assert_eq!(dark[0].1, Style::new().bright_cyan());
+        assert_eq!(dark[1].1, Style::new().bright_cyan().italic());
+
+        let light = color_positions(
+            Side::Right,
+            BackgroundColor::Light,
+            true,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(light.len(), 2);
+        assert_eq!(light[0].1, Style::new().cyan());
+        assert_eq!(light[1].1, Style::new().cyan().italic());
+
+        let no_hl = color_positions(
+            Side::Left,
+            BackgroundColor::Dark,
+            false,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(no_hl.len(), 2);
+        assert_eq!(no_hl[0].1, Style::new().bright_cyan());
+        assert_eq!(no_hl[1].1, Style::new().bright_cyan());
+    }
+
+    #[test]
+    fn test_format_move_banner_singular_and_plural() {
+        let single = MoveGroup {
+            id: 1,
+            lhs_start: 1.into(),
+            lhs_end: 1.into(),
+            rhs_start: 4.into(),
+            rhs_end: 4.into(),
+            has_edits: false,
+            matched_nodes: 10,
+        };
+        assert_eq!(
+            format_move_banner(Side::Left, &single),
+            "↷ moved to line 5 (#1)"
+        );
+        assert_eq!(
+            format_move_banner(Side::Right, &single),
+            "↶ moved from line 2 (#1)"
+        );
+
+        let edited_single = MoveGroup {
+            id: 2,
+            has_edits: true,
+            ..single
+        };
+        assert_eq!(
+            format_move_banner(Side::Left, &edited_single),
+            "↷ moved to line 5, edited (#2)"
+        );
+        assert_eq!(
+            format_move_banner(Side::Right, &edited_single),
+            "↶ moved from line 2, edited (#2)"
+        );
     }
 }

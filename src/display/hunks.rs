@@ -642,12 +642,13 @@ fn either_side_equal(
 
 /// Given a set of matched lines between the LHS and RHS, return the
 /// start and end indexes in `matched_lines` that should be displayed
-/// for `hunk`.
-pub(crate) fn matched_lines_indexes_for_hunk(
+/// for `hunk`, or `None` if the hunk's lines are not present in this
+/// slice.
+pub(crate) fn try_matched_lines_indexes_for_hunk(
     matched_lines: &[(Option<LineNumber>, Option<LineNumber>)],
     hunk: &Hunk,
     num_context_lines: usize,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let mut hunk_lhs_novel = hunk.novel_lhs.iter().copied().collect::<Vec<_>>();
     hunk_lhs_novel.sort();
 
@@ -680,8 +681,8 @@ pub(crate) fn matched_lines_indexes_for_hunk(
         }
     }
 
-    let mut start_i = start_i.expect("Hunk lines should be present in matched lines");
-    let mut end_i = end_i.expect("Hunk lines should be present in matched lines");
+    let mut start_i = start_i?;
+    let mut end_i = end_i?;
     if start_i >= num_context_lines {
         start_i -= num_context_lines;
     } else {
@@ -694,7 +695,19 @@ pub(crate) fn matched_lines_indexes_for_hunk(
         end_i = matched_lines.len();
     }
 
-    (start_i, end_i)
+    Some((start_i, end_i))
+}
+
+/// Given a set of matched lines between the LHS and RHS, return the
+/// start and end indexes in `matched_lines` that should be displayed
+/// for `hunk`.
+pub(crate) fn matched_lines_indexes_for_hunk(
+    matched_lines: &[(Option<LineNumber>, Option<LineNumber>)],
+    hunk: &Hunk,
+    num_context_lines: usize,
+) -> (usize, usize) {
+    try_matched_lines_indexes_for_hunk(matched_lines, hunk, num_context_lines)
+        .expect("Hunk lines should be present in matched lines")
 }
 
 #[cfg(test)]

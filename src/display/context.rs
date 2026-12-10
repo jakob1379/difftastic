@@ -147,9 +147,11 @@ fn matched_lines_from_unchanged(
                     opposite_pos.first().map(|p| p.line)
                 }
             }
-            MatchKind::Novel { .. } | MatchKind::NovelWord { .. } | MatchKind::Ignored { .. } => {
-                None
-            }
+            // Moves are not monotonic, so they must not influence alignment.
+            MatchKind::Novel { .. }
+            | MatchKind::NovelWord { .. }
+            | MatchKind::Ignored { .. }
+            | MatchKind::Moved { .. } => None,
         };
 
         let should_insert = match highest_line {
@@ -351,7 +353,10 @@ pub(crate) fn opposite_positions(
                     opposite_lines.insert(opposite_span.line);
                 }
             }
-            MatchKind::Novel { .. } | MatchKind::NovelWord { .. } | MatchKind::Ignored { .. } => {}
+            MatchKind::Novel { .. }
+            | MatchKind::NovelWord { .. }
+            | MatchKind::Ignored { .. }
+            | MatchKind::Moved { .. } => {}
         }
     }
 

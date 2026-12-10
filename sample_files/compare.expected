@@ -53,7 +53,7 @@ sample_files/contiguous_1.js sample_files/contiguous_2.js
 7ac6081dee02e3529a88defca194bc00  -
 
 sample_files/css_1.css sample_files/css_2.css
-6d53cbb5dc5d66adfad2d8d67c883178  -
+6aa86ae2335333c0c3eea51271702985  -
 
 sample_files/dart_1.dart sample_files/dart_2.dart
 2cacc19ded574d97416eed1a3da513e6  -
@@ -242,13 +242,13 @@ sample_files/simple_1.txt sample_files/simple_2.txt
 b0a13567bfdd36c854d9d2f537c704de  -
 
 sample_files/slider_1.rs sample_files/slider_2.rs
-094b0ef7fc4a565f993ffb077192edb4  -
+5b1b69f95ea08c3928d3c1e1faf1712b  -
 
 sample_files/slider_at_end_1.json sample_files/slider_at_end_2.json
 6c994cd99226f6584f74f531bb27d54f  -
 
 sample_files/slow_1.rs sample_files/slow_2.rs
-302a9e9ae2af1ecc800d906ea67c74dd  -
+4c9960461d9651c36e3b9d14c5e491c8  -
 
 sample_files/small_1.js sample_files/small_2.js
 86b1132b6c17fcc2cbec65b1c248baa9  -

@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 
+use crate::diff::moves::MoveGroup;
 use crate::display::hunks::Hunk;
 use crate::parse::guess_language::{self, language_name};
 use crate::parse::syntax::MatchedPos;
@@ -45,6 +46,7 @@ pub(crate) struct DiffResult {
 
     pub(crate) lhs_positions: Vec<MatchedPos>,
     pub(crate) rhs_positions: Vec<MatchedPos>,
+    pub(crate) moves: Vec<MoveGroup>,
 
     /// If the two files do not have exactly the same bytes, the
     /// number of bytes in each file.

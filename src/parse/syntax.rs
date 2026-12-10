@@ -14,6 +14,7 @@ use self::Syntax::*;
 use crate::diff::changes::ChangeKind::*;
 use crate::diff::changes::{ChangeKind, ChangeMap};
 use crate::diff::lcs_diff;
+use crate::diff::moves::MoveId;
 use crate::hash::DftHashMap;
 use crate::lines::{is_all_whitespace, split_on_newlines};
 use crate::words::split_words_and_numbers;
@@ -41,6 +42,14 @@ impl fmt::Debug for ChangeKind<'_> {
             }
             Novel => "Novel".to_owned(),
             IgnoredPunctuation => "Ignorable".to_owned(),
+            Moved(node, move_id) => format!("Moved(ID: {}, move: {})", node.id(), move_id),
+            MovedReplacedComment(lhs_node, rhs_node, move_id)
+            | MovedReplacedString(lhs_node, rhs_node, move_id) => format!(
+                "MovedReplaced(lhs ID: {}, rhs ID: {}, move: {})",
+                lhs_node.id(),
+                rhs_node.id(),
+                move_id
+            ),
         };
         f.write_str(&desc)
     }
@@ -711,13 +720,23 @@ pub(crate) enum MatchKind {
     /// A syntactic token that was ignored by the AST diff (e.g. when
     /// ignoring comments for diffing).
     Ignored { highlight: TokenKind },
+    /// A token that is unchanged but has moved relative to the
+    /// surrounding code. Excluded from line alignment, as moves are
+    /// not monotonic.
+    Moved {
+        highlight: TokenKind,
+        move_id: MoveId,
+    },
 }
 
 impl MatchKind {
     pub(crate) fn is_novel(&self) -> bool {
         matches!(
             self,
-            Self::Novel { .. } | Self::NovelWord { .. } | Self::UnchangedPartOfNovelItem { .. }
+            Self::Novel { .. }
+                | Self::NovelWord { .. }
+                | Self::UnchangedPartOfNovelItem { .. }
+                | Self::Moved { .. }
         )
     }
 }
@@ -903,6 +922,41 @@ impl MatchedPos {
                 };
 
                 split_atom_words(this_content, &pos, opposite_content, opposite_pos, kind)
+            }
+            MovedReplacedComment(this, opposite, move_id)
+            | MovedReplacedString(this, opposite, move_id) => {
+                let replaced = if let MovedReplacedComment(..) = ck {
+                    ReplacedComment(this, opposite)
+                } else {
+                    ReplacedString(this, opposite)
+                };
+                // Unchanged words become Moved rather than
+                // UnchangedPartOfNovelItem, so they never feed line
+                // alignment.
+                Self::new(replaced, highlight, &pos, is_close_delim)
+                    .into_iter()
+                    .map(|mp| match mp.kind {
+                        MatchKind::UnchangedPartOfNovelItem { highlight, .. } => Self {
+                            kind: MatchKind::Moved { highlight, move_id },
+                            pos: mp.pos,
+                        },
+                        _ => mp,
+                    })
+                    .collect()
+            }
+            Moved(_, move_id) => {
+                let kind = MatchKind::Moved { highlight, move_id };
+                let mut mps = vec![];
+                for line_pos in &pos {
+                    if pos.len() == 1 && line_pos.start_col == line_pos.end_col {
+                        continue;
+                    }
+                    mps.push(Self {
+                        kind: kind.clone(),
+                        pos: *line_pos,
+                    });
+                }
+                mps
             }
             Unchanged(opposite) => {
                 let opposite_pos = match opposite {
