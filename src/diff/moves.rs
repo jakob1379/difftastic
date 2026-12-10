@@ -1293,7 +1293,11 @@ mod tests {
         moves: Vec<MoveGroup>,
     }
 
-    fn diff_rust<'a>(arena: &'a Arena<Syntax<'a>>, lhs_src: &str, rhs_src: &str) -> Diffed<'a> {
+    fn outer_diff_rust<'a>(
+        arena: &'a Arena<Syntax<'a>>,
+        lhs_src: &str,
+        rhs_src: &str,
+    ) -> (Vec<&'a Syntax<'a>>, Vec<&'a Syntax<'a>>, ChangeMap<'a>) {
         let config = from_language(Language::Rust);
         let lhs = parse(arena, lhs_src, config, false);
         let rhs = parse(arena, rhs_src, config, false);
@@ -1313,7 +1317,11 @@ mod tests {
         }
         fix_all_sliders(Language::Rust, &lhs, &mut change_map);
         fix_all_sliders(Language::Rust, &rhs, &mut change_map);
+        (lhs, rhs, change_map)
+    }
 
+    fn diff_rust<'a>(arena: &'a Arena<Syntax<'a>>, lhs_src: &str, rhs_src: &str) -> Diffed<'a> {
+        let (lhs, rhs, mut change_map) = outer_diff_rust(arena, lhs_src, rhs_src);
         let moves = mark_moves(
             Language::Rust,
             &lhs,
@@ -1391,10 +1399,14 @@ mod tests {
             assert!(all_moved_on_line(&lhs_mps, line));
             assert!(all_moved_on_line(&rhs_mps, line + 11));
         }
-        assert!(lhs_mps.iter().all(|mp| mp.kind
-            != MatchKind::Novel {
-                highlight: crate::parse::syntax::TokenKind::Delimiter
-            }));
+        assert!(lhs_mps.iter().all(|mp| !matches!(
+            mp.kind,
+            MatchKind::Novel { .. } | MatchKind::NovelWord { .. }
+        )));
+        assert!(rhs_mps.iter().all(|mp| !matches!(
+            mp.kind,
+            MatchKind::Novel { .. } | MatchKind::NovelWord { .. }
+        )));
     }
 
     #[test]
@@ -1403,9 +1415,20 @@ mod tests {
         let d = diff_rust(&arena, &join(&[ALPHA, BETA]), &join(&[BETA, ALPHA]));
 
         assert_eq!(d.moves.len(), 1);
-        let ((ls, le), (rs, re)) = lines(&d.moves[0]);
-        assert_eq!(le - ls, re - rs);
+        let range = lines(&d.moves[0]);
+        assert!(
+            [((0, 4), (5, 9)), ((6, 9), (0, 3))].contains(&range),
+            "unexpected swap move range: {range:?}"
+        );
         assert!(!d.moves[0].has_edits);
+        let lhs_mps = d.lhs_positions();
+        let rhs_mps = d.rhs_positions();
+        for line in range.0 .0..=range.0 .1 {
+            assert!(all_moved_on_line(&lhs_mps, line));
+        }
+        for line in range.1 .0..=range.1 .1 {
+            assert!(all_moved_on_line(&rhs_mps, line));
+        }
     }
 
     #[test]
@@ -1460,6 +1483,21 @@ mod tests {
         assert_eq!(d.moves.len(), 1);
         assert_eq!(lines(&d.moves[0]), ((0, 4), (9, 13)));
         assert!(d.moves[0].has_edits);
+
+        let lhs_mps = d.lhs_positions();
+        let rhs_mps = d.rhs_positions();
+        assert!(all_moved_on_line(&lhs_mps, 0));
+        assert!(all_moved_on_line(&rhs_mps, 9));
+        for line in 1..=3 {
+            let kinds = kinds_on_line(&lhs_mps, line);
+            assert!(kinds.iter().any(|k| matches!(k, MatchKind::Novel { .. })));
+            assert!(kinds.iter().any(|k| matches!(k, MatchKind::Moved { .. })));
+        }
+        for line in 10..=12 {
+            let kinds = kinds_on_line(&rhs_mps, line);
+            assert!(kinds.iter().any(|k| matches!(k, MatchKind::Novel { .. })));
+            assert!(kinds.iter().any(|k| matches!(k, MatchKind::Moved { .. })));
+        }
     }
 
     #[test]
@@ -1542,28 +1580,36 @@ fn helper(conn: &Conn) {
         let d = diff_rust(&arena, lhs, rhs);
 
         assert_eq!(d.moves.len(), 1);
-        let ((ls, le), (rs, re)) = lines(&d.moves[0]);
-        assert_eq!(le - ls, 2);
-        assert_eq!(re - rs, 2);
+        let range = lines(&d.moves[0]);
+        assert!(
+            [((1, 3), (4, 6)), ((4, 6), (1, 3))].contains(&range),
+            "unexpected sibling-run move range: {range:?}"
+        );
         assert!(!d.moves[0].has_edits);
     }
 
     #[test]
     fn test_reindented_move() {
         let arena = Arena::new();
+        // `mod inner` is intentionally larger than `helper` so outer diff keeps
+        // `mod inner` unchanged and moves `helper` from column 0 into column 4.
         let lhs = "fn helper(values: &[i32]) -> i32 {
     values.iter().map(|v| v * 3).sum()
 }
 
 mod inner {
-    pub fn keep() -> u32 {
-        42
+    pub fn keep(items: &[u32]) -> u32 {
+        let base = items.iter().copied().sum::<u32>();
+        let bonus = items.len() as u32 * 7;
+        base + bonus + 42
     }
 }
 ";
         let rhs = "mod inner {
-    pub fn keep() -> u32 {
-        42
+    pub fn keep(items: &[u32]) -> u32 {
+        let base = items.iter().copied().sum::<u32>();
+        let bonus = items.len() as u32 * 7;
+        base + bonus + 42
     }
 
     fn helper(values: &[i32]) -> i32 {
@@ -1573,10 +1619,8 @@ mod inner {
 ";
         let d = diff_rust(&arena, lhs, rhs);
 
-        // Either `helper` moved into the module, or `keep` moved
-        // before it: both are a single three-line move.
         assert_eq!(d.moves.len(), 1);
-        assert!([((0, 2), (5, 7)), ((5, 7), (1, 3))].contains(&lines(&d.moves[0])));
+        assert_eq!(lines(&d.moves[0]), ((0, 2), (7, 9)));
         assert!(!d.moves[0].has_edits);
     }
 
@@ -1651,11 +1695,389 @@ mod inner {
     }
 
     #[test]
-    fn test_moved_is_novel() {
-        let kind = MatchKind::Moved {
-            highlight: crate::parse::syntax::TokenKind::Delimiter,
-            move_id: 1,
+    fn test_different_node_kind_is_not_a_move() {
+        let arena = Arena::new();
+        // `if` and `while` share nearly all tokens (`ready && active`, `{ break; }`)
+        // and no child subtree has >= MOVE_MIN_NODES, so only `same_kind`'s
+        // leading-keyword check (`"if"` vs `"while"`) prevents pairing them.
+        let lhs = "fn host(ready: bool, active: bool) {
+    loop {
+        if ready && active {
+            break;
+        }
+        let a = compute_step(1, 2, 3);
+        let b = compute_step(4, 5, 6);
+        record_metric(\"loop\", a + b);
+    }
+}
+";
+        let rhs = "fn host(ready: bool, active: bool) {
+    loop {
+        let a = compute_step(1, 2, 3);
+        let b = compute_step(4, 5, 6);
+        record_metric(\"loop\", a + b);
+        while ready && active {
+            break;
+        }
+    }
+}
+";
+        let d = diff_rust(&arena, lhs, rhs);
+        assert!(d.moves.is_empty(), "unexpected moves: {:?}", d.moves);
+    }
+
+    #[test]
+    fn test_exact_match_ambiguity_not_a_move() {
+        let arena = Arena::new();
+        // Standalone multi-line block comments are atoms (only handled by
+        // `exact_subtrees`, never `fuzzy_subtrees`). Deleting two identical
+        // copies on LHS and adding one on RHS triggers `l.len() != r.len()`,
+        // and moving 5 identical copies triggers `l.len() > 4`.
+        let block =
+            "/* Shared explanatory comment block\n   spanning multiple lines for moves. */\n";
+        let lhs_unbalanced = join(&[block, block, ALPHA, BETA]);
+        let rhs_unbalanced = join(&[ALPHA, BETA, block]);
+        let d_unbalanced = diff_rust(&arena, &lhs_unbalanced, &rhs_unbalanced);
+        assert!(
+            d_unbalanced.moves.is_empty(),
+            "expected ambiguous 2-to-1 exact match to be skipped: {:?}",
+            d_unbalanced.moves
+        );
+
+        let lhs_many = join(&[block, block, block, block, block, ALPHA, BETA]);
+        let rhs_many = join(&[ALPHA, BETA, block, block, block, block, block]);
+        let d_many = diff_rust(&arena, &lhs_many, &rhs_many);
+        assert!(
+            d_many.moves.is_empty(),
+            "expected 5-to-5 exact match above ambiguity cap to be skipped: {:?}",
+            d_many.moves
+        );
+    }
+
+    #[test]
+    fn test_multiline_comment_and_string_moves() {
+        let arena = Arena::new();
+        // Multi-line comment >= 20 non-whitespace chars is detected as a move.
+        let long_comment =
+            "/* Detailed protocol explanation\n   spanning multiple comment lines. */\n";
+        let d_long = diff_rust(
+            &arena,
+            &join(&[long_comment, ALPHA, BETA]),
+            &join(&[ALPHA, BETA, long_comment]),
+        );
+        assert_eq!(d_long.moves.len(), 1);
+        assert_eq!(lines(&d_long.moves[0]), ((0, 1), (11, 12)));
+        assert!(!d_long.moves[0].has_edits);
+
+        // Short multi-line comment (< 20 non-whitespace chars) is rejected.
+        let short_comment = "/* hi\n   ok */\n";
+        let d_short = diff_rust(
+            &arena,
+            &join(&[short_comment, ALPHA, BETA]),
+            &join(&[ALPHA, BETA, short_comment]),
+        );
+        assert!(
+            d_short.moves.is_empty(),
+            "short comment should not be a move: {:?}",
+            d_short.moves
+        );
+
+        // Multi-line string literal containing an empty middle line must emit
+        // `MatchKind::Moved` on every line, including the empty line.
+        let str_fn = "fn banner() -> &'static str {\n    \"line one text\n\nline three text\"\n}\n";
+        let d_str = diff_rust(
+            &arena,
+            &join(&[str_fn, ALPHA, BETA]),
+            &join(&[ALPHA, BETA, str_fn]),
+        );
+        assert_eq!(d_str.moves.len(), 1);
+        assert_eq!(lines(&d_str.moves[0]), ((0, 4), (11, 15)));
+        let lhs_mps = d_str.lhs_positions();
+        let rhs_mps = d_str.rhs_positions();
+        assert!(all_moved_on_line(&lhs_mps, 2));
+        assert!(all_moved_on_line(&rhs_mps, 13));
+    }
+
+    #[test]
+    fn test_single_line_fuzzy_move_with_unchanged_descendant() {
+        let arena = Arena::new();
+        let lhs = "fn one_line(a: i32) -> i32 { let x = a * 10 + 1; x + 20 }\n\nfn anchor_a(x: i32) -> i32 {\n    let a = x + 1;\n    println!(\"a {}\", a);\n    a * 2\n}\n";
+        let rhs = "const TAG: u8 = 10;\n\nfn anchor_a(x: i32) -> i32 {\n    let a = x + 1;\n    println!(\"a {}\", a);\n    a * 2\n}\n\nfn one_line(a: i32) -> i32 { let x = a * 10 + 2; x + 20 }\n";
+        let (lhs_roots, rhs_roots, mut change_map) = outer_diff_rust(&arena, lhs, rhs);
+
+        let lhs_ix = SideIndex::new(&lhs_roots, &change_map);
+        let fn_i = lhs_ix.of(lhs_roots[0]);
+        assert!(
+            lhs_ix.unchanged_spans[fn_i] > 0,
+            "expected outer diff to leave >= 1 unchanged span inside `one_line`"
+        );
+        assert!(
+            !Matcher::is_unchanged_container(&lhs_ix, fn_i, &change_map),
+            "`one_line` must not be an unchanged container"
+        );
+
+        let moves = mark_moves(
+            Language::Rust,
+            &lhs_roots,
+            &rhs_roots,
+            &mut change_map,
+            DEFAULT_GRAPH_LIMIT,
+        );
+        assert_eq!(moves.len(), 1, "moves: {moves:?}");
+        assert_eq!(lines(&moves[0]), ((0, 0), (8, 8)));
+        assert!(moves[0].has_edits);
+
+        let neg_lhs = "fn run(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let first = compute_val(a, b, c, d, 1);
+    mid_one(a, b);
+    mid_two(c, d);
+    let second = fallback(a);
+    first + second
+}
+";
+        let neg_rhs = "fn run(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let first = fallback(a);
+    mid_one(a, b);
+    mid_two(c, d);
+    let second = compute_val(a, b, c, d, 2);
+    first + second
+}
+";
+        let d_neg = diff_rust(&arena, neg_lhs, neg_rhs);
+        assert!(
+            d_neg.moves.is_empty(),
+            "inline single-line sub-expression on unchanged line must not be a move: {:?}",
+            d_neg.moves
+        );
+    }
+
+    #[test]
+    fn test_multiple_moves_separated_by_occupied_line_and_coalescing() {
+        let arena = Arena::new();
+        let delta =
+            "fn delta(flag: bool) -> &'static str {\n    if flag { \"enabled\" } else { \"disabled\" }\n}\n";
+
+        // Two moved functions separated by an unchanged anchor on both sides
+        // must remain two distinct MoveGroups (#1 and #2) with distinct move_ids.
+        let lhs_sep = join(&[GAMMA, ALPHA, delta, BETA]);
+        let rhs_sep = join(&[ALPHA, GAMMA, BETA, delta]);
+        let d_sep = diff_rust(&arena, &lhs_sep, &rhs_sep);
+        assert_eq!(d_sep.moves.len(), 2, "moves: {:?}", d_sep.moves);
+        assert_eq!(d_sep.moves[0].id, 1);
+        assert_eq!(d_sep.moves[1].id, 2);
+        assert_eq!(lines(&d_sep.moves[0]), ((0, 2), (6, 8)));
+        assert_eq!(lines(&d_sep.moves[1]), ((10, 12), (15, 17)));
+        let lhs_mps = d_sep.lhs_positions();
+        assert!(
+            lhs_mps
+                .iter()
+                .any(|mp| matches!(mp.kind, MatchKind::Moved { move_id: 1, .. })
+                    && mp.pos.line.0 == 0)
+        );
+        assert!(lhs_mps.iter().any(
+            |mp| matches!(mp.kind, MatchKind::Moved { move_id: 2, .. }) && mp.pos.line.0 == 10
+        ));
+
+        // Two adjacent moved functions separated only by a blank line (one exact,
+        // one edited) coalesce into a single MoveGroup with `has_edits == true`.
+        let delta_edited = delta.replace("\"disabled\"", "\"paused\"");
+        let lhs_adj = join(&[GAMMA, delta, ALPHA, BETA]);
+        let rhs_adj = join(&[ALPHA, BETA, GAMMA, &delta_edited]);
+        let d_adj = diff_rust(&arena, &lhs_adj, &rhs_adj);
+        assert_eq!(d_adj.moves.len(), 1, "moves: {:?}", d_adj.moves);
+        assert_eq!(lines(&d_adj.moves[0]), ((0, 6), (11, 17)));
+        assert!(d_adj.moves[0].has_edits);
+    }
+
+    #[test]
+    fn test_adds_outside_absorbed_rejects_unrelated_outer_container() {
+        let arena = Arena::new();
+        // `if flag_old` is Novel and contains unchanged `keep_anchor();` plus
+        // an already-claimed exact sibling-run move. The outer `if` candidate
+        // only adds `if` outside the absorbed move, so `adds_outside_absorbed`
+        // must reject swallowing the outer `if` and keep only the clean inner move.
+        let lhs = "fn host(flag_old: bool, flag_new: bool) {
+    if flag_old {
+        keep_anchor(100, 200);
+        moved_inner_a(1, 2, 3);
+        moved_inner_b(4, 5, 6);
+    }
+    mid_anchor_1(10, 20);
+    mid_anchor_2(30, 40);
+}
+";
+        let rhs = "fn host(flag_old: bool, flag_new: bool) {
+    keep_anchor(100, 200);
+    mid_anchor_1(10, 20);
+    mid_anchor_2(30, 40);
+    if flag_new {
+        moved_inner_a(1, 2, 3);
+        moved_inner_b(4, 5, 6);
+    }
+}
+";
+        let d = diff_rust(&arena, lhs, rhs);
+
+        assert_eq!(d.moves.len(), 1, "moves: {:?}", d.moves);
+        assert_eq!(lines(&d.moves[0]), ((3, 4), (5, 6)));
+        assert!(!d.moves[0].has_edits);
+    }
+
+    #[test]
+    fn test_displaced_pairs_predicates() {
+        let arena = Arena::new();
+
+        // 1. Non-displaced in-place fuzzy pair must be rejected by Step 3.
+        let lhs_inplace = join(&[
+            ALPHA,
+            "fn old_worker(input: &[i32]) -> i32 {\n    let mut acc = 1;\n    for v in input {\n        acc += v * 3;\n    }\n    acc + 10\n}\n",
+            BETA,
+        ]);
+        let rhs_inplace = join(&[
+            ALPHA,
+            "fn new_worker(items: &[i32]) -> i32 {\n    let mut sum = 1;\n    for v in items {\n        sum += v * 3;\n    }\n    sum + 10\n}\n",
+            BETA,
+        ]);
+        let d_inplace = diff_rust(&arena, &lhs_inplace, &rhs_inplace);
+        assert!(
+            d_inplace.moves.is_empty(),
+            "in-place rewrite must not be reported as a move: {:?}",
+            d_inplace.moves
+        );
+
+        // 2. Direct `Matcher::displaced_pairs` check covering `changed_container`
+        // alone (no crossing of unchanged anchors and no other moves): moving
+        // a function from inside `mod inner` to top-level immediately after `mod inner`.
+        let config = from_language(Language::Rust);
+        let lhs_c_src = "mod inner {\n    fn keep() -> u32 { 1 }\n    fn moved_fn(v: i32) -> i32 { v * 3 }\n}\n";
+        let rhs_c_src =
+            "mod inner {\n    fn keep() -> u32 { 1 }\n}\nfn moved_fn(v: i32) -> i32 { v * 3 }\n";
+        let lhs_c = parse(&arena, lhs_c_src, config, false);
+        let rhs_c = parse(&arena, rhs_c_src, config, false);
+        init_all_info(&lhs_c, &rhs_c);
+        // Mark only `mod inner` unchanged so `moved_fn` sits inside an unchanged
+        // container on LHS and at top-level (no container) on RHS, without
+        // crossing any unchanged node's pre-order span.
+        let mut cm_container = ChangeMap::default();
+        cm_container.insert(lhs_c[0], ChangeKind::Unchanged(rhs_c[0]));
+        cm_container.insert(rhs_c[0], ChangeKind::Unchanged(lhs_c[0]));
+        let lhs_ix = SideIndex::new(&lhs_c, &cm_container);
+        let lhs_moved = lhs_ix
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(i, &n)| {
+                (matches!(n, Syntax::List { .. })
+                    && lhs_ix.lines[i] == Some((2, 2))
+                    && leading_keyword(n) == Some("fn"))
+                .then_some(n)
+            })
+            .expect("lhs moved_fn");
+        let rhs_moved = rhs_c[1];
+        let mut container_matcher = Matcher {
+            lhs: lhs_ix,
+            rhs: SideIndex::new(&rhs_c, &cm_container),
+            pairs: vec![],
         };
-        assert!(kind.is_novel());
+        container_matcher.try_claim_exact(vec![lhs_moved], vec![rhs_moved]);
+        assert_eq!(container_matcher.pairs.len(), 1);
+        assert_eq!(container_matcher.displaced_pairs(&cm_container), vec![0]);
+
+        // 3. Direct `Matcher::displaced_pairs` check covering `crosses_move`
+        // with zero unchanged anchors and rejecting a non-displaced pair.
+        let lhs_src = join(&[ALPHA, BETA]);
+        let rhs_src = join(&[BETA, ALPHA]);
+        let lhs_roots = parse(&arena, &lhs_src, config, false);
+        let rhs_roots = parse(&arena, &rhs_src, config, false);
+        init_all_info(&lhs_roots, &rhs_roots);
+        let empty_cm = ChangeMap::default();
+        let mut crossing = Matcher {
+            lhs: SideIndex::new(&lhs_roots, &empty_cm),
+            rhs: SideIndex::new(&rhs_roots, &empty_cm),
+            pairs: vec![],
+        };
+        crossing.try_claim_exact(vec![lhs_roots[0]], vec![rhs_roots[1]]);
+        crossing.try_claim_exact(vec![lhs_roots[1]], vec![rhs_roots[0]]);
+        assert_eq!(crossing.pairs.len(), 2);
+        assert_eq!(crossing.displaced_pairs(&empty_cm), vec![0, 1]);
+
+        // Same order, zero unchanged anchors, same top-level container -> neither displaced.
+        let mut non_crossing = Matcher {
+            lhs: SideIndex::new(&lhs_roots, &empty_cm),
+            rhs: SideIndex::new(&lhs_roots, &empty_cm),
+            pairs: vec![],
+        };
+        non_crossing.try_claim_exact(vec![lhs_roots[0]], vec![lhs_roots[0]]);
+        non_crossing.try_claim_exact(vec![lhs_roots[1]], vec![lhs_roots[1]]);
+        assert_eq!(non_crossing.pairs.len(), 2);
+        assert!(non_crossing.displaced_pairs(&empty_cm).is_empty());
+    }
+
+    #[test]
+    fn test_max_bag_work_budget_isolation() {
+        let arena = Arena::new();
+        let depth = 170;
+        let elems = (0..6500)
+            .map(|i| format!("{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut big_moved = String::from("fn huge_moved() {\n");
+        for _ in 0..depth {
+            big_moved.push_str("{ ");
+        }
+        big_moved.push_str("let _a = [");
+        big_moved.push_str(&elems);
+        big_moved.push_str("];");
+        for _ in 0..depth {
+            big_moved.push_str(" }");
+        }
+        big_moved.push_str("\n}\n");
+
+        let delta =
+            "fn delta(flag: bool) -> &'static str {\n    if flag { \"on\" } else { \"off\" }\n}\n";
+        let gamma_edited = GAMMA.replace("v * 3", "v * 4");
+        let lhs = join(&[&big_moved, ALPHA, GAMMA, BETA, delta]);
+        let rhs = join(&[ALPHA, BETA, &gamma_edited, delta, &big_moved]);
+
+        let (lhs_roots, rhs_roots, mut change_map) = outer_diff_rust(&arena, &lhs, &rhs);
+
+        let lhs_ix = SideIndex::new(&lhs_roots, &change_map);
+        let big_end = lhs_ix.end[lhs_ix.of(lhs_roots[0])];
+        let unbudgeted_work: usize = Matcher::candidates(&lhs_ix, false)
+            .into_iter()
+            .filter(|&i| i < big_end && matches!(lhs_ix.nodes[i], Syntax::List { .. }))
+            .map(|i| lhs_ix.end[i] - i)
+            .sum();
+        assert!(
+            unbudgeted_work > MAX_BAG_WORK,
+            "expected > {MAX_BAG_WORK} potential work in `big_moved`, got {unbudgeted_work}"
+        );
+
+        let moves = mark_moves(
+            Language::Rust,
+            &lhs_roots,
+            &rhs_roots,
+            &mut change_map,
+            DEFAULT_GRAPH_LIMIT,
+        );
+        assert_eq!(moves.len(), 2, "moves: {moves:?}");
+        assert!(!moves[0].has_edits);
+        assert_eq!(lines(&moves[0]), ((0, 2), (19, 21)));
+        assert!(moves[1].has_edits);
+        assert_eq!(lines(&moves[1]), ((10, 12), (11, 13)));
+    }
+
+    #[test]
+    fn test_precomputed_significance_matches_reference() {
+        let arena = Arena::new();
+        let src = format!(
+            "mod docs {{\n    // Detailed protocol explanation\n    // spanning multiple comment lines.\n}}\nmod tiny {{\n    // hi\n    // ok\n}}\nmod split {{\n    // abcdefghij\n    // klmnopqrst\n}}\nfn kw() {{\n    loop {{\n        break;\n        continue;\n        return;\n    }}\n    call(\n        arg,\n    );\n    let _ = \"a\nb\";\n}}\nfn two() {{\n    foo\n}}\nmod twenty {{\n    // abcdefgh\n    // abcdefgh\n}}\nmod nineteen {{\n    // abcdefgh\n    // abcdefg\n}}\nfn kw2() {{\n    return\n        x;\n}}\n{ALPHA}{BETA}"
+        );
+        let roots = parse(&arena, &src, from_language(Language::Rust), false);
+        init_all_info(&roots, &[]);
+        let ix = SideIndex::new(&roots, &ChangeMap::default());
+        for (i, &n) in ix.nodes.iter().enumerate() {
+            assert_eq!(ix.significant[i], is_significant(&[n]), "node {i}: {n:?}");
+        }
     }
 }

@@ -1477,16 +1477,29 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
         let lines: Vec<&str> = out.lines().collect();
         let lhs_banner = lines
             .iter()
-            .position(|l| l.trim_start() == "↷ moved to lines 20-26 (#1)")
+            .position(|l| l.contains("↷"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(lines[lhs_banner].starts_with("  "), "{out}");
-        assert!(lines[lhs_banner + 1].contains("fn moved_function"), "{out}");
+        assert_eq!(
+            lines[lhs_banner], "      ↷ moved to lines 20-26 (#1)",
+            "{out}"
+        );
+        assert!(
+            lines[lhs_banner + 1].starts_with(" 1  . fn moved_function"),
+            "{out}"
+        );
 
         let rhs_banner = lines
             .iter()
-            .position(|l| l.trim_start() == "↶ moved from lines 1-7 (#1)")
+            .position(|l| l.contains("↶"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(lines[rhs_banner + 1].contains("fn moved_function"), "{out}");
+        assert_eq!(
+            lines[rhs_banner], "      ↶ moved from lines 1-7 (#1)",
+            "{out}"
+        );
+        assert!(
+            lines[rhs_banner + 1].starts_with("   20 fn moved_function"),
+            "{out}"
+        );
         assert_eq!(banner_lines(&out).len(), 2, "{out}");
     }
 
@@ -1497,17 +1510,41 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
             "{}\n{MOVED_RS}",
             UNCHANGED_RS.replace("count: usize", "limit: u64")
         );
-        let (out, moves) = render_rs(&lhs, &rhs, &DisplayOptions::default());
+        let opts = DisplayOptions {
+            display_mode: DisplayMode::SideBySideShowBoth,
+            ..DisplayOptions::default()
+        };
+        let (out, moves) = render_rs(&lhs, &rhs, &opts);
         assert_eq!(moves.len(), 1, "{out}");
 
         let lines: Vec<&str> = out.lines().collect();
-        let i = lines
+        let lhs_i = lines
             .iter()
             .position(|l| l.contains("↷"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert_eq!(lines[i], "   ↷ moved to lines 20-26 (#1)", "{out}");
-        assert!(lines[i + 1].starts_with(" 1 fn moved_function"), "{out}");
-        assert!(lines[i + 1].contains("  . "), "not two-column:\n{out}");
+        assert_eq!(lines[lhs_i], "   ↷ moved to lines 20-26 (#1)", "{out}");
+        assert!(
+            lines[lhs_i + 1].starts_with(" 1 fn moved_function"),
+            "{out}"
+        );
+        assert!(lines[lhs_i + 1].contains("   . "), "not two-column:\n{out}");
+
+        let rhs_i = lines
+            .iter()
+            .position(|l| l.contains("↶"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            lines[rhs_i].starts_with("   ")
+                && lines[rhs_i].ends_with("↶ moved from lines 1-7 (#1)"),
+            "expected two-column RHS banner:\n{out}"
+        );
+        assert!(
+            lines[rhs_i + 1].starts_with("   ")
+                && lines[rhs_i + 1]
+                    .trim_start()
+                    .starts_with("20 fn moved_function"),
+            "{out}"
+        );
         assert_eq!(banner_lines(&out).len(), 2, "{out}");
     }
 
@@ -1516,20 +1553,22 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
         let lhs = format!("{ALPHA_RS}\n{BETA_RS}");
         let rhs = format!("{BETA_RS}\n{ALPHA_RS}");
         let (out, moves) = render_rs(&lhs, &rhs, &DisplayOptions::default());
-        assert!(!moves.is_empty(), "{out}");
+        assert_eq!(moves.len(), 1, "{out}");
 
-        let banners = banner_lines(&out);
-        assert_eq!(banners.len(), moves.len() * 2, "{out}");
-        for line in &banners {
-            assert_eq!(line, line.trim_end(), "trailing whitespace: {line:?}");
-            assert!(line.starts_with(" "), "gutter must be blank: {line:?}");
-        }
-        for g in &moves {
-            let lhs_banner = style::format_move_banner(Side::Left, g);
-            let rhs_banner = style::format_move_banner(Side::Right, g);
-            assert!(out.contains(&lhs_banner), "{out}");
-            assert!(out.contains(&rhs_banner), "{out}");
-        }
+        let lines: Vec<&str> = out.lines().collect();
+        let lhs_pos = lines
+            .iter()
+            .position(|l| l.contains("↷"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let rhs_pos = lines
+            .iter()
+            .position(|l| l.contains("↶"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(lines[lhs_pos], "      ↷ moved to lines 12-18 (#1)", "{out}");
+        assert!(lines[lhs_pos + 1].contains("fn alpha"), "{out}");
+        assert_eq!(lines[rhs_pos], "      ↶ moved from lines 1-7 (#1)", "{out}");
+        assert!(lines[rhs_pos + 1].contains("fn alpha"), "{out}");
+        assert_eq!(banner_lines(&out).len(), 2, "{out}");
     }
 
     #[test]
@@ -1585,55 +1624,107 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
     #[test]
     fn test_move_banners_cyan_with_color() {
         let (lhs, rhs) = moved_down();
-        let display_options = DisplayOptions {
+
+        // Dark background: bright cyan (96) + italic (3) on banners, bright cyan on
+        // line numbers AND on moved code tokens themselves.
+        let dark_opts = DisplayOptions {
             use_color: true,
+            background_color: BackgroundColor::Dark,
             ..DisplayOptions::default()
         };
-        let (out, moves) = render_rs(&lhs, &rhs, &display_options);
-        let banner = style::format_move_banner(Side::Left, &moves[0]);
-        let styled = style::style_move_banner(&banner, &display_options);
-        assert_ne!(styled, banner);
-        assert!(out.contains(&styled), "{out:?}");
-
-        let moved_line_num = style::apply_line_number_style(
-            &format_line_num_padded(0.into(), 3),
-            LineNumberStyle::Moved,
-            Side::Left,
-            &display_options,
+        let (dark_out, _) = render_rs(&lhs, &rhs, &dark_opts);
+        assert!(
+            dark_out.contains("\x1b[96;3m↷ moved to lines 20-26 (#1)\x1b[0m"),
+            "missing dark cyan+italic banner:\n{dark_out:?}"
         );
-        assert!(out.contains(&moved_line_num), "{out:?}");
+        assert!(
+            dark_out.contains("\x1b[96m 1 \x1b[0m"),
+            "missing dark cyan moved line number:\n{dark_out:?}"
+        );
+        assert!(
+            dark_out.contains("\x1b[96mfn moved_function\x1b[0m")
+                || dark_out.contains("\x1b[96mfn\x1b[0m"),
+            "missing dark cyan on moved code token:\n{dark_out:?}"
+        );
+
+        // Light background: normal cyan (36), never bright cyan (96).
+        let light_opts = DisplayOptions {
+            use_color: true,
+            background_color: BackgroundColor::Light,
+            ..DisplayOptions::default()
+        };
+        let (light_out, _) = render_rs(&lhs, &rhs, &light_opts);
+        assert!(
+            light_out.contains("\x1b[36;3m↷ moved to lines 20-26 (#1)\x1b[0m"),
+            "missing light cyan+italic banner:\n{light_out:?}"
+        );
+        assert!(
+            light_out.contains("\x1b[36mfn moved_function\x1b[0m")
+                || light_out.contains("\x1b[36mfn\x1b[0m"),
+            "missing light cyan on moved code token:\n{light_out:?}"
+        );
+        assert!(
+            !light_out.contains("\x1b[96"),
+            "unexpected bright cyan:\n{light_out:?}"
+        );
     }
 
     #[test]
     fn test_move_banners_narrow_terminal() {
-        let cases = [moved_down(), {
-            (
-                format!("{ALPHA_RS}\n{BETA_RS}"),
-                format!("{BETA_RS}\n{ALPHA_RS}"),
-            )
-        }];
-        for width in [40, 60] {
-            for (lhs, rhs) in &cases {
-                let display_options = DisplayOptions {
-                    terminal_width: width,
-                    ..DisplayOptions::default()
-                };
-                let (out, moves) = render_rs(lhs, rhs, &display_options);
-                assert!(!moves.is_empty());
-                let banners = banner_lines(&out);
-                assert!(!banners.is_empty(), "{out}");
-                for line in banners {
-                    assert!(line.width() <= width, "{width}: {line:?}\n{out}");
+        let (lhs, rhs) = moved_down();
+
+        // Single-column narrow width (24): gutter is 6 cols, leaving 18 cols so
+        // the 27-col banner MUST wrap onto 2 lines.
+        let sc_opts = DisplayOptions {
+            terminal_width: 24,
+            ..DisplayOptions::default()
+        };
+        let (sc_out, moves) = render_rs(&lhs, &rhs, &sc_opts);
+        assert_eq!(moves.len(), 1);
+        let sc_lines: Vec<&str> = sc_out.lines().collect();
+        let b = sc_lines
+            .iter()
+            .position(|l| l.contains("↷"))
+            .unwrap_or_else(|| panic!("{sc_out}"));
+        assert_eq!(sc_lines[b], "      ↷ moved to lines", "{sc_out}");
+        assert_eq!(sc_lines[b + 1], "      20-26 (#1)", "{sc_out}");
+        assert!(sc_lines[b + 2].contains("fn moved_function"), "{sc_out}");
+        assert!(sc_lines[b].width() <= 24 && sc_lines[b + 1].width() <= 24);
+        assert_eq!(sc_lines[b], sc_lines[b].trim_end());
+        assert_eq!(sc_lines[b + 1], sc_lines[b + 1].trim_end());
+
+        // Two-column narrow width (40) with color off and on: every non-header
+        // line must fit within `width` and banners must wrap onto >= 2 lines.
+        for use_color in [false, true] {
+            let tc_opts = DisplayOptions {
+                terminal_width: 40,
+                use_color,
+                display_mode: DisplayMode::SideBySideShowBoth,
+                ..DisplayOptions::default()
+            };
+            let (tc_out, moves) = render_rs(&lhs, &rhs, &tc_opts);
+            assert_eq!(moves.len(), 1);
+            let plain = strip_ansi(&tc_out);
+            let lines: Vec<&str> = plain.lines().collect();
+            for line in &lines {
+                if !line.contains(" --- ") {
+                    assert!(
+                        line.width() <= 40,
+                        "overflow (color={use_color}): {line:?}\n{plain}"
+                    );
                 }
-                let unwrapped: String = strip_ansi(&out).split_whitespace().collect();
-                for g in &moves {
-                    for side in [Side::Left, Side::Right] {
-                        let banner: String = style::format_move_banner(side, g)
-                            .split_whitespace()
-                            .collect();
-                        assert!(unwrapped.contains(&banner), "{width}: {banner}\n{out}");
-                    }
-                }
+            }
+            let lhs_b = lines.iter().position(|l| l.contains("↷")).unwrap();
+            assert!(
+                !lines[lhs_b + 1].contains("fn moved_function"),
+                "expected wrapped two-column banner:\n{plain}"
+            );
+            let unwrapped: String = plain.split_whitespace().collect();
+            for side in [Side::Left, Side::Right] {
+                let banner: String = style::format_move_banner(side, &moves[0])
+                    .split_whitespace()
+                    .collect();
+                assert!(unwrapped.contains(&banner), "missing {banner}\n{plain}");
             }
         }
     }
@@ -1685,14 +1776,75 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
             &result.rhs_positions,
             &result.moves,
         );
-        assert!(!strip_ansi(&out).contains("moved to"), "{out}");
-        let novel_line_num = apply_line_number_style(
+        let plain = strip_ansi(&out);
+        assert!(!plain.contains("moved to"), "{plain}");
+        assert!(!plain.contains("moved from"), "{plain}");
+        assert!(
+            !out.contains("\x1b[96") && !out.contains("\x1b[36"),
+            "{out:?}"
+        );
+        let plain_lines: Vec<&str> = plain.lines().collect();
+        assert!(plain_lines[0].contains(" --- "), "{plain}");
+        assert!(
+            plain_lines[1].starts_with(" 1  . fn moved_function"),
+            "{plain}"
+        );
+
+        let lhs_novel_num = apply_line_number_style(
             &format_line_num_padded(0.into(), 3),
             LineNumberStyle::Novel,
             Side::Left,
             &display_options,
         );
-        assert!(out.contains(&novel_line_num), "{out:?}");
+        let rhs_novel_num = apply_line_number_style(
+            &format_line_num_padded(19.into(), 3),
+            LineNumberStyle::Novel,
+            Side::Right,
+            &display_options,
+        );
+        assert!(out.contains(&lhs_novel_num), "{out:?}");
+        assert!(out.contains(&rhs_novel_num), "{out:?}");
+    }
+
+    #[test]
+    fn test_line_num_style_blank_line_in_move() {
+        let empty_styles = DftHashMap::default();
+        let unedited = [MoveGroup {
+            id: 1,
+            lhs_start: 1.into(),
+            lhs_end: 5.into(),
+            rhs_start: 10.into(),
+            rhs_end: 14.into(),
+            has_edits: false,
+            matched_nodes: 20,
+        }];
+        let edited = [MoveGroup {
+            has_edits: true,
+            ..unedited[0]
+        }];
+
+        // Blank line inside an unedited move gets `Moved`; inside an edited
+        // move (or outside any move) it falls back to `Novel`.
+        assert_eq!(
+            line_num_style(Some(3.into()), true, &empty_styles, &unedited, Side::Left),
+            LineNumberStyle::Moved
+        );
+        assert_eq!(
+            line_num_style(Some(12.into()), true, &empty_styles, &unedited, Side::Right),
+            LineNumberStyle::Moved
+        );
+        assert_eq!(
+            line_num_style(Some(3.into()), true, &empty_styles, &edited, Side::Left),
+            LineNumberStyle::Novel
+        );
+        assert_eq!(
+            line_num_style(Some(8.into()), true, &empty_styles, &unedited, Side::Left),
+            LineNumberStyle::Novel
+        );
+        assert_eq!(
+            line_num_style(Some(3.into()), false, &empty_styles, &unedited, Side::Left),
+            LineNumberStyle::Unchanged
+        );
     }
 
     #[test]
@@ -1700,13 +1852,15 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
         let matched_lines: Vec<(Option<LineNumber>, Option<LineNumber>)> = vec![
             (Some(0.into()), Some(0.into())),
             (Some(1.into()), None),
+            (Some(1.into()), None),
             (Some(2.into()), None),
             (None, Some(1.into())),
             (Some(3.into()), Some(2.into())),
             (None, Some(3.into())),
             (Some(4.into()), Some(4.into())),
         ];
-        let index = MatchedLinesIndex::new(&matched_lines, 5, 5);
+        // Undersized initial capacities exercise the dynamic `resize` path.
+        let index = MatchedLinesIndex::new(&matched_lines, 1, 1);
 
         let hunks = [
             Hunk {
@@ -1740,5 +1894,177 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
                 );
             }
         }
+
+        // Empty / missing hunks return None, and empty / OOB ranges return (None, None).
+        let empty_hunk = Hunk {
+            novel_lhs: DftHashSet::default(),
+            novel_rhs: DftHashSet::default(),
+            lines: vec![],
+        };
+        let missing_hunk = Hunk {
+            novel_lhs: [99.into()].into_iter().collect(),
+            novel_rhs: DftHashSet::default(),
+            lines: vec![],
+        };
+        assert_eq!(index.hunk_bounds(&empty_hunk, 3), None);
+        assert_eq!(index.hunk_bounds(&missing_hunk, 3), None);
+        assert_eq!(index.last_lines_in_range(3, 3), (None, None));
+        assert_eq!(index.last_lines_in_range(4, 2), (None, None));
+        assert_eq!(
+            index.last_lines_in_range(0, matched_lines.len() + 1),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn test_render_out_of_order_hunks_gutter_and_offset() {
+        // 120-line file where Hunk 1 is at 3-digit line 105 (0-indexed 104) and
+        // Hunk 2 is out-of-order back at 1-digit line 3 (0-indexed 2).
+        let lhs_src: String = (0..120).map(|i| format!("line_{i}\n")).collect();
+        let rhs_src: String = (0..120)
+            .map(|i| match i {
+                2 => "changed_early\n".to_owned(),
+                104 => "changed_late\n".to_owned(),
+                _ => format!("line_{i}\n"),
+            })
+            .collect();
+
+        let make_pos = |line: u32, len: u32, novel: bool| MatchedPos {
+            kind: if novel {
+                crate::parse::syntax::MatchKind::Novel {
+                    highlight: crate::parse::syntax::TokenKind::Atom(
+                        crate::parse::syntax::AtomKind::Normal,
+                    ),
+                }
+            } else {
+                crate::parse::syntax::MatchKind::UnchangedToken {
+                    highlight: crate::parse::syntax::TokenKind::Atom(
+                        crate::parse::syntax::AtomKind::Normal,
+                    ),
+                    self_pos: vec![SingleLineSpan {
+                        line: line.into(),
+                        start_col: 0,
+                        end_col: len,
+                    }],
+                    opposite_pos: vec![SingleLineSpan {
+                        line: line.into(),
+                        start_col: 0,
+                        end_col: len,
+                    }],
+                }
+            },
+            pos: SingleLineSpan {
+                line: line.into(),
+                start_col: 0,
+                end_col: len,
+            },
+        };
+
+        let lhs_mps: Vec<MatchedPos> = (0..120u32)
+            .map(|i| make_pos(i, format!("line_{i}").len() as u32, i == 2 || i == 104))
+            .collect();
+        let rhs_mps: Vec<MatchedPos> = (0..120u32)
+            .map(|i| {
+                let len = match i {
+                    2 => "changed_early".len(),
+                    104 => "changed_late".len(),
+                    _ => format!("line_{i}").len(),
+                } as u32;
+                make_pos(i, len, i == 2 || i == 104)
+            })
+            .collect();
+
+        let hunk_late = Hunk {
+            novel_lhs: [104.into()].into_iter().collect(),
+            novel_rhs: [104.into()].into_iter().collect(),
+            lines: vec![(Some(104.into()), Some(104.into()))],
+        };
+        let hunk_early = Hunk {
+            novel_lhs: [2.into()].into_iter().collect(),
+            novel_rhs: [2.into()].into_iter().collect(),
+            lines: vec![(Some(2.into()), Some(2.into()))],
+        };
+
+        let opts = DisplayOptions {
+            num_context_lines: 1,
+            ..DisplayOptions::default()
+        };
+        let out = render(
+            &[hunk_late, hunk_early],
+            &opts,
+            "ooo.txt",
+            None,
+            &FileFormat::PlainText,
+            &lhs_src,
+            &rhs_src,
+            &lhs_mps,
+            &rhs_mps,
+            &[],
+        );
+
+        // Both hunks must render, and the 1-digit line 3 in the second hunk
+        // must be padded to 4 chars ("  3 ") because max visible line across
+        // ALL hunks is 106 (3 digits + 1 space), not 4 from the last hunk.
+        assert!(out.contains("105 line_104"), "{out}");
+        assert!(out.contains("changed_late"), "{out}");
+        let (_, early) = out
+            .split_once("ooo.txt --- 2/2 --- ")
+            .expect("expected 2/2 header");
+        assert!(
+            !early.contains("  1 line_0"),
+            "out-of-order hunk leaked extra leading context:\n{out}"
+        );
+        assert!(
+            early.contains("  2 line_1"),
+            "out-of-order hunk lost leading context:\n{out}"
+        );
+        assert!(
+            early.contains("  3 line_2"),
+            "gutter width ignored earlier hunk:\n{out}"
+        );
+        assert!(
+            early.contains("  4 line_3") && !early.contains("  5 line_4"),
+            "out-of-order hunk trailing context boundary mismatch:\n{out}"
+        );
+        assert!(early.contains("changed_early"), "{out}");
+
+        // Overlapping hunks: Hunk 1 at row 5 (`num_ctx = 3`) starts at row 2,
+        // advancing `matched_lines_offset` to 2. Hunk 2 at row 4 has
+        // `raw_start = 4 >= matched_lines_offset` and `4 - 3 = 1 < 2`, so
+        // clamping to `matched_lines_offset` starts Hunk 2 at row 2 (`line_2`),
+        // not row 1 (`line_1`).
+        let h1 = Hunk {
+            novel_lhs: [5.into()].into_iter().collect(),
+            novel_rhs: [5.into()].into_iter().collect(),
+            lines: vec![(Some(5.into()), Some(5.into()))],
+        };
+        let h2 = Hunk {
+            novel_lhs: [4.into()].into_iter().collect(),
+            novel_rhs: [4.into()].into_iter().collect(),
+            lines: vec![(Some(4.into()), Some(4.into()))],
+        };
+        let overlap_out = render(
+            &[h1, h2],
+            &DisplayOptions {
+                num_context_lines: 3,
+                ..DisplayOptions::default()
+            },
+            "overlap.txt",
+            None,
+            &FileFormat::PlainText,
+            &lhs_src,
+            &rhs_src,
+            &lhs_mps,
+            &rhs_mps,
+            &[],
+        );
+        let (_, hunk2) = overlap_out
+            .split_once("overlap.txt --- 2/2 --- ")
+            .expect("expected 2/2 header");
+        assert!(hunk2.contains("line_2"), "{overlap_out}");
+        assert!(
+            !hunk2.contains("line_1"),
+            "second hunk leaked pre-offset context:\n{overlap_out}"
+        );
     }
 }

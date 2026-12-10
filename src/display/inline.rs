@@ -289,25 +289,25 @@ mod tests {
     fn test_move_banner_announced_once_per_side() {
         let display_options = DisplayOptions::default();
         let moves = [group()];
-        let mut announced = DftHashSet::default();
+        let mut announced_lhs = DftHashSet::default();
 
-        let first = move_banners(
+        let lhs_first = move_banners(
             &moves,
             0.into(),
             Side::Left,
-            &mut announced,
+            &mut announced_lhs,
             2,
             &display_options,
         );
-        let second = move_banners(
+        let lhs_second = move_banners(
             &moves,
             1.into(),
             Side::Left,
-            &mut announced,
+            &mut announced_lhs,
             2,
             &display_options,
         );
-        let outside = move_banners(
+        let lhs_outside = move_banners(
             &moves,
             5.into(),
             Side::Left,
@@ -316,17 +316,59 @@ mod tests {
             &display_options,
         );
 
-        assert_eq!(first, vec!["     ↷ moved to lines 10-12 (#1)".to_owned()]);
-        assert!(second.is_empty());
-        assert!(outside.is_empty());
+        assert_eq!(
+            lhs_first,
+            vec!["     ↷ moved to lines 10-12 (#1)".to_owned()]
+        );
+        assert!(lhs_second.is_empty());
+        assert!(lhs_outside.is_empty());
+
+        // Right side tracks its own announcement independently.
+        let mut announced_rhs = DftHashSet::default();
+        let rhs_first = move_banners(
+            &moves,
+            9.into(),
+            Side::Right,
+            &mut announced_rhs,
+            2,
+            &display_options,
+        );
+        let rhs_second = move_banners(
+            &moves,
+            10.into(),
+            Side::Right,
+            &mut announced_rhs,
+            2,
+            &display_options,
+        );
+        let rhs_outside = move_banners(
+            &moves,
+            0.into(),
+            Side::Right,
+            &mut DftHashSet::default(),
+            2,
+            &display_options,
+        );
+        assert_eq!(
+            rhs_first,
+            vec!["     ↶ moved from lines 1-3 (#1)".to_owned()]
+        );
+        assert!(rhs_second.is_empty());
+        assert!(rhs_outside.is_empty());
     }
 
     #[test]
     fn test_move_banner_color() {
         let moves = [group()];
         let never = DisplayOptions::default();
-        let always = DisplayOptions {
+        let dark = DisplayOptions {
             use_color: true,
+            background_color: crate::display::style::BackgroundColor::Dark,
+            ..DisplayOptions::default()
+        };
+        let light = DisplayOptions {
+            use_color: true,
+            background_color: crate::display::style::BackgroundColor::Light,
             ..DisplayOptions::default()
         };
 
@@ -338,18 +380,32 @@ mod tests {
             2,
             &never,
         );
-        let colored = move_banners(
+        let dark_colored = move_banners(
             &moves,
             0.into(),
             Side::Left,
             &mut DftHashSet::default(),
             2,
-            &always,
+            &dark,
+        );
+        let light_colored = move_banners(
+            &moves,
+            0.into(),
+            Side::Left,
+            &mut DftHashSet::default(),
+            2,
+            &light,
         );
 
         assert!(!plain[0].contains('\x1b'));
-        assert!(colored[0].starts_with("     \x1b["));
-        assert!(colored[0].contains("↷ moved to lines 10-12 (#1)"));
+        assert_eq!(
+            dark_colored[0],
+            "     \x1b[96;3m↷ moved to lines 10-12 (#1)\x1b[0m"
+        );
+        assert_eq!(
+            light_colored[0],
+            "     \x1b[36;3m↷ moved to lines 10-12 (#1)\x1b[0m"
+        );
     }
 
     #[test]
@@ -362,5 +418,7 @@ mod tests {
         assert_eq!(style_of(1, false), LineNumberStyle::Unchanged);
         assert_eq!(style_of(1, true), LineNumberStyle::Moved);
         assert_eq!(style_of(2, true), LineNumberStyle::Novel);
+        assert_eq!(style_of(99, true), LineNumberStyle::Novel);
+        assert_eq!(style_of(99, false), LineNumberStyle::Unchanged);
     }
 }

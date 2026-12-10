@@ -482,12 +482,38 @@ mod tests {
         let rhs = format!("{UNCHANGED_RS}\n{edited}");
         let file = diff_json(&lhs, &rhs);
 
-        assert_eq!(file["moves"][0]["id"], 1, "{file}");
-        assert_eq!(file["moves"][0]["edited"], true, "{file}");
-        let changes = changes(&file);
-        assert!(changes.iter().any(|c| c["move_id"] == 1), "{file}");
+        assert_eq!(
+            file["moves"],
+            serde_json::json!([{
+                "id": 1,
+                "edited": true,
+                "lhs": {"start": 0, "end": 6},
+                "rhs": {"start": 9, "end": 15},
+            }])
+        );
+
+        let side_changes = |side: &str| -> Vec<&serde_json::Value> {
+            file["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|chunk| chunk.as_array().unwrap())
+                .filter_map(|line| line[side]["changes"].as_array())
+                .flatten()
+                .collect()
+        };
+        let lhs_changes = side_changes("lhs");
+        let rhs_changes = side_changes("rhs");
+        assert!(lhs_changes.iter().any(|c| c["move_id"] == 1), "{file}");
+        assert!(rhs_changes.iter().any(|c| c["move_id"] == 1), "{file}");
         assert!(
-            changes
+            lhs_changes
+                .iter()
+                .any(|c| c.get("move_id").is_none() && c["content"] == "2"),
+            "{file}"
+        );
+        assert!(
+            rhs_changes
                 .iter()
                 .any(|c| c.get("move_id").is_none() && c["content"] == "3"),
             "{file}"
@@ -501,5 +527,116 @@ mod tests {
 
         assert!(file.get("moves").is_none(), "{file}");
         assert!(changes(&file).iter().all(|c| c.get("move_id").is_none()));
+    }
+
+    #[test]
+    fn test_multiple_moves_and_out_of_order_hunk_fallback() {
+        let second = "fn second_helper(flag: bool) -> &'static str {\n    if flag {\n        \"on\"\n    } else {\n        \"off\"\n    }\n}\n";
+        let anchor_b = "fn anchor_b(x: i32) -> i32 {\n    let doubled = x * 2;\n    println!(\"{}\", doubled);\n    doubled + 5\n}\n";
+        // Extra blank line before `second` on LHS aligns RHS's `MOVED_RS` start
+        // one row earlier than LHS's `second` start, so LHS Hunk A advances
+        // `matched_lines_offset` past RHS Hunk B's start and exercises the
+        // out-of-order fallback in `File::from`.
+        let lhs = format!("{MOVED_RS}\n{UNCHANGED_RS}\n\n{second}\n{anchor_b}");
+        let rhs = format!("{UNCHANGED_RS}\n{MOVED_RS}\n{anchor_b}\n{second}");
+
+        let path = crate::options::FileArgument::NamedPath("test.rs".into());
+        let summary = crate::diff_file_content(
+            "test.rs",
+            None,
+            &path,
+            &path,
+            &lhs,
+            &rhs,
+            &crate::options::DisplayOptions::default(),
+            &crate::options::DiffOptions::default(),
+            &[],
+        );
+
+        // Self-verify that at least one hunk genuinely triggers the
+        // `try_matched_lines_indexes_for_hunk(...) == None` fallback path.
+        let opposite_to_lhs = opposite_positions(&summary.lhs_positions);
+        let opposite_to_rhs = opposite_positions(&summary.rhs_positions);
+        let raw_hunks = matched_pos_to_hunks(&summary.lhs_positions, &summary.rhs_positions);
+        let hunks = merge_adjacent(
+            &raw_hunks,
+            &opposite_to_lhs,
+            &opposite_to_rhs,
+            lhs.max_line(),
+            rhs.max_line(),
+            0,
+        );
+        let lhs_lines: Vec<_> = crate::lines::split_on_newlines(&lhs).collect();
+        let rhs_lines: Vec<_> = crate::lines::split_on_newlines(&rhs).collect();
+        let full_matched = all_matched_lines_filled(
+            &summary.lhs_positions,
+            &summary.rhs_positions,
+            &lhs_lines,
+            &rhs_lines,
+        );
+        let mut offset = 0;
+        let mut fallback_idx = None;
+        for (idx, hunk) in hunks.iter().enumerate() {
+            if let Some((start_i, _)) =
+                try_matched_lines_indexes_for_hunk(&full_matched[offset..], hunk, 0)
+            {
+                offset += start_i;
+            } else {
+                fallback_idx = Some(idx);
+            }
+        }
+        let fallback_idx = fallback_idx
+            .expect("expected fixture to trigger out-of-order hunk fallback in json::File::from");
+
+        let file = serde_json::to_value(File::from(&summary)).unwrap();
+        assert_eq!(
+            file["moves"],
+            serde_json::json!([
+                {"id": 1, "edited": false, "lhs": {"start": 0, "end": 6}, "rhs": {"start": 9, "end": 15}},
+                {"id": 2, "edited": false, "lhs": {"start": 18, "end": 24}, "rhs": {"start": 23, "end": 29}},
+            ]),
+            "{file}"
+        );
+        let chunks = file["chunks"].as_array().unwrap();
+        assert_eq!(chunks.len(), hunks.len(), "{file}");
+        assert!(chunks.iter().all(|c| !c.as_array().unwrap().is_empty()));
+
+        // Verify the fallback chunk itself starts at pre-offset RHS line 9 and
+        // contains the moved RHS `moved_function` tokens (not a truncated or wrong slice).
+        let fallback_chunk = chunks[fallback_idx].as_array().unwrap();
+        assert_eq!(fallback_chunk.len(), 7, "{file}");
+        assert_eq!(fallback_chunk[0]["rhs"]["line_number"], 9, "{file}");
+        assert_eq!(
+            fallback_chunk.last().unwrap()["rhs"]["line_number"],
+            15,
+            "{file}"
+        );
+        assert!(
+            fallback_chunk[0]["rhs"]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["move_id"] == 1 && c["content"] == "moved_function"),
+            "{file}"
+        );
+
+        let rhs_changes: Vec<&serde_json::Value> = chunks
+            .iter()
+            .flat_map(|c| c.as_array().unwrap())
+            .filter_map(|line| line["rhs"]["changes"].as_array())
+            .flatten()
+            .collect();
+        assert!(
+            rhs_changes
+                .iter()
+                .any(|c| c["move_id"] == 1 && c["content"] == "moved_function"),
+            "{file}"
+        );
+        assert!(
+            rhs_changes
+                .iter()
+                .any(|c| c["move_id"] == 2 && c["content"] == "second_helper"),
+            "{file}"
+        );
     }
 }

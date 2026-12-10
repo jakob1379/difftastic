@@ -814,4 +814,97 @@ mod tests {
         );
         assert_eq!(res, vec!["foobar", "      "])
     }
+
+    #[test]
+    fn test_color_positions_moved() {
+        let span = |start_col, end_col| SingleLineSpan {
+            line: 0.into(),
+            start_col,
+            end_col,
+        };
+        let mps = vec![
+            MatchedPos {
+                kind: MatchKind::Moved {
+                    highlight: TokenKind::Atom(AtomKind::Normal),
+                    move_id: 1,
+                },
+                pos: span(0, 3),
+            },
+            MatchedPos {
+                kind: MatchKind::Moved {
+                    highlight: TokenKind::Atom(AtomKind::Comment),
+                    move_id: 1,
+                },
+                pos: span(4, 10),
+            },
+        ];
+
+        let dark = color_positions(
+            Side::Left,
+            BackgroundColor::Dark,
+            true,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(dark.len(), 2);
+        assert_eq!(dark[0].1, Style::new().bright_cyan());
+        assert_eq!(dark[1].1, Style::new().bright_cyan().italic());
+
+        let light = color_positions(
+            Side::Right,
+            BackgroundColor::Light,
+            true,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(light.len(), 2);
+        assert_eq!(light[0].1, Style::new().cyan());
+        assert_eq!(light[1].1, Style::new().cyan().italic());
+
+        let no_hl = color_positions(
+            Side::Left,
+            BackgroundColor::Dark,
+            false,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(no_hl.len(), 2);
+        assert_eq!(no_hl[0].1, Style::new().bright_cyan());
+        assert_eq!(no_hl[1].1, Style::new().bright_cyan());
+    }
+
+    #[test]
+    fn test_format_move_banner_singular_and_plural() {
+        let single = MoveGroup {
+            id: 1,
+            lhs_start: 1.into(),
+            lhs_end: 1.into(),
+            rhs_start: 4.into(),
+            rhs_end: 4.into(),
+            has_edits: false,
+            matched_nodes: 10,
+        };
+        assert_eq!(
+            format_move_banner(Side::Left, &single),
+            "↷ moved to line 5 (#1)"
+        );
+        assert_eq!(
+            format_move_banner(Side::Right, &single),
+            "↶ moved from line 2 (#1)"
+        );
+
+        let edited_single = MoveGroup {
+            id: 2,
+            has_edits: true,
+            ..single
+        };
+        assert_eq!(
+            format_move_banner(Side::Left, &edited_single),
+            "↷ moved to line 5, edited (#2)"
+        );
+        assert_eq!(
+            format_move_banner(Side::Right, &edited_single),
+            "↶ moved from line 2, edited (#2)"
+        );
+    }
 }

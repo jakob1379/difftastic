@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Value};
+use unicode_width::UnicodeWidthStr;
 
 const MOVED_RS: &str = r#"fn moved_function(values: &[i64]) -> i64 {
     let mut total = 0;
@@ -177,6 +178,89 @@ fn json_changes(file: &Value) -> Vec<&Value> {
         .collect()
 }
 
+fn json_side_changes<'a>(file: &'a Value, side: &str) -> Vec<&'a Value> {
+    file["chunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|chunk| chunk.as_array().into_iter().flatten())
+        .filter_map(|line| line.get(side))
+        .flat_map(|s| s["changes"].as_array().into_iter().flatten())
+        .collect()
+}
+
+fn is_fg_color_code(p: &str) -> bool {
+    matches!(p.parse::<u8>(), Ok(30..=37 | 90..=97))
+}
+
+fn find_styled_span(
+    s: &str,
+    required_codes: &[&str],
+    mut predicate: impl FnMut(&str) -> bool,
+) -> bool {
+    let mut rest = s;
+    let mut active: Vec<&str> = Vec::new();
+    while !rest.is_empty() {
+        if let Some(idx) = rest.find("\x1b[") {
+            let text = &rest[..idx];
+            if !text.is_empty()
+                && required_codes.iter().all(|c| active.contains(c))
+                && predicate(text)
+            {
+                return true;
+            }
+            rest = &rest[idx + 2..];
+            let Some(end) = rest.find(|c: char| c.is_ascii_alphabetic()) else {
+                break;
+            };
+            if rest.as_bytes()[end] == b'm' {
+                let params = &rest[..end];
+                if params.is_empty() || params == "0" {
+                    active.clear();
+                } else {
+                    for p in params.split(';') {
+                        match p {
+                            "" | "0" => active.clear(),
+                            "39" => active.retain(|c| !is_fg_color_code(c)),
+                            "22" => active.retain(|c| *c != "1" && *c != "2"),
+                            "23" => active.retain(|c| *c != "3"),
+                            "24" => active.retain(|c| *c != "4"),
+                            _ => {
+                                if is_fg_color_code(p) {
+                                    active.retain(|c| !is_fg_color_code(c));
+                                }
+                                if !active.contains(&p) {
+                                    active.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rest = &rest[end + 1..];
+        } else {
+            if required_codes.iter().all(|c| active.contains(c)) && predicate(rest) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Returns true if `s` contains a styled text span whose active SGR parameters
+/// include every code in `required_codes` and whose literal text contains `token`.
+fn has_styled_token(s: &str, token: &str, required_codes: &[&str]) -> bool {
+    find_styled_span(s, required_codes, |text| text.contains(token))
+}
+
+/// Returns true if `s` contains a styled text span whose active SGR parameters
+/// include every code in `required_codes` and whose literal text equals `token`
+/// exactly (preventing e.g. line number `"23 "` from matching token `"3"`).
+fn has_exact_styled_token(s: &str, token: &str, required_codes: &[&str]) -> bool {
+    find_styled_span(s, required_codes, |text| text == token)
+}
+
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -285,10 +369,30 @@ fn rust_function_moved_exact() {
         )),
         "{out}"
     );
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
     assert!(!out.contains(", edited"), "{out}");
 
     let out = colored("rs", &lhs, &rhs, &[]);
-    assert!(has_cyan(&out), "no cyan for moved code:\n{out:?}");
+    assert!(
+        has_styled_token(&out, "↷ moved to", &["96", "3"]),
+        "move banner not styled cyan+italic:\n{out:?}"
+    );
+    let moved_fn_lines: Vec<&str> = out
+        .lines()
+        .filter(|l| strip_ansi(l).contains("fn moved_function"))
+        .collect();
+    assert_eq!(moved_fn_lines.len(), 2, "{out:?}");
+    for line in moved_fn_lines {
+        assert!(
+            has_styled_token(line, "moved_function", &["96"]),
+            "moved code token not styled cyan:\n{line:?}"
+        );
+        assert!(
+            !has_red(line) && !has_green(line),
+            "pure moved line should not be red/green:\n{line:?}"
+        );
+    }
     assert_move_banners(&strip_ansi(&out));
 
     let out = colored("rs", &lhs, &rhs, &["--detect-moves=off"]);
@@ -333,20 +437,54 @@ fn rust_function_moved_with_line_edit() {
     let (lhs, rhs) = moved_down(&edited_moved_rs());
 
     let out = plain("rs", &lhs, &rhs, &[]);
-    assert_move_banners(&out);
-    assert!(out.contains(", edited (#1)"), "{out}");
+    assert!(out.contains("↷ moved to lines 20-27, edited (#1)"), "{out}");
+    assert!(out.contains("↶ moved from lines 1-7, edited (#1)"), "{out}");
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
 
     let out = colored("rs", &lhs, &rhs, &[]);
-    assert!(has_cyan(&out), "no cyan for moved code:\n{out:?}");
-    assert!(has_red(&out), "no red for removed tokens:\n{out:?}");
-    assert!(has_green(&out), "no green for added tokens:\n{out:?}");
+    assert!(
+        has_styled_token(&out, "moved_function", &["96"]),
+        "moved code token not styled cyan:\n{out:?}"
+    );
+    assert!(
+        has_exact_styled_token(&out, "2", &["91"]),
+        "removed token '2' not styled red:\n{out:?}"
+    );
+    assert!(
+        has_exact_styled_token(&out, "3", &["92"]) && has_styled_token(&out, "-=", &["92"]),
+        "added edit tokens not styled green:\n{out:?}"
+    );
 
     let file = json_output("rs", &lhs, &rhs, &[]);
+    assert_eq!(file["moves"].as_array().unwrap().len(), 1, "{file}");
     assert_eq!(file["moves"][0]["id"], 1, "{file}");
     assert_eq!(file["moves"][0]["edited"], true, "{file}");
-    let changes = json_changes(&file);
-    assert!(changes.iter().any(|c| c["move_id"] == 1), "{file}");
-    assert!(changes.iter().any(|c| c.get("move_id").is_none()), "{file}");
+
+    let lhs_unmoved: Vec<&str> = json_side_changes(&file, "lhs")
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    let rhs_unmoved: Vec<&str> = json_side_changes(&file, "rhs")
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(lhs_unmoved, vec!["2"], "{file}");
+    assert_eq!(rhs_unmoved, vec!["3", "total", "-=", "1", ";"], "{file}");
+    assert!(
+        json_side_changes(&file, "lhs")
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "moved_function"),
+        "{file}"
+    );
+    assert!(
+        json_side_changes(&file, "rhs")
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "moved_function"),
+        "{file}"
+    );
 }
 
 #[test]
@@ -354,8 +492,31 @@ fn rust_function_moved_with_variable_rename() {
     let (lhs, rhs) = moved_down(&MOVED_RS.replace("total", "sum"));
 
     let out = plain("rs", &lhs, &rhs, &[]);
-    assert_move_banners(&out);
-    assert!(out.contains(", edited (#1)"), "{out}");
+    assert!(out.contains("↷ moved to lines 20-26, edited (#1)"), "{out}");
+    assert!(out.contains("↶ moved from lines 1-7, edited (#1)"), "{out}");
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
+
+    let file = json_output("rs", &lhs, &rhs, &[]);
+    assert_eq!(file["moves"].as_array().unwrap().len(), 1, "{file}");
+    let lhs_unmoved: Vec<&str> = json_side_changes(&file, "lhs")
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    let rhs_unmoved: Vec<&str> = json_side_changes(&file, "rhs")
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(lhs_unmoved, vec!["total", "total", "total"], "{file}");
+    assert_eq!(rhs_unmoved, vec!["sum", "sum", "sum"], "{file}");
+    assert!(
+        json_side_changes(&file, "rhs")
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "moved_function"),
+        "{file}"
+    );
 }
 
 #[test]
@@ -363,8 +524,31 @@ fn rust_function_moved_with_pub_visibility() {
     let (lhs, rhs) = moved_down(&MOVED_RS.replace("fn moved_function", "pub fn moved_function"));
 
     let out = plain("rs", &lhs, &rhs, &[]);
-    assert_move_banners(&out);
-    assert!(out.contains(", edited (#1)"), "{out}");
+    assert!(out.contains("↷ moved to lines 20-26, edited (#1)"), "{out}");
+    assert!(out.contains("↶ moved from lines 1-7, edited (#1)"), "{out}");
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
+
+    let file = json_output("rs", &lhs, &rhs, &[]);
+    assert_eq!(file["moves"].as_array().unwrap().len(), 1, "{file}");
+    let unmoved: Vec<&str> = json_changes(&file)
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(unmoved, vec!["pub"], "{file}");
+    assert!(
+        json_side_changes(&file, "rhs")
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "fn"),
+        "{file}"
+    );
+    assert!(
+        json_side_changes(&file, "rhs")
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "moved_function"),
+        "{file}"
+    );
 }
 
 #[test]
@@ -519,16 +703,23 @@ func Report(name string, values []int, enabled bool) {
 ";
 
     let out = plain("go", lhs, rhs, &[]);
-    assert_move_banners(&out);
+    assert!(out.contains("↷ moved to lines 21-26 (#1)"), "{out}");
+    assert!(out.contains("↶ moved from lines 10-15 (#1)"), "{out}");
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
     assert!(!out.contains(", edited"), "{out}");
 }
 
 #[test]
 fn moved_comment_and_string_word_edit() {
+    // Edit one word inside the `//` comment AND one word inside a string literal
+    // to exercise both `MovedReplacedComment` and `MovedReplacedString`.
     let lhs = format!("{COMMENTED_RS}\n{UNCHANGED_RS}");
     let rhs = format!(
         "{UNCHANGED_RS}\n{}",
-        COMMENTED_RS.replace("friendly", "concise")
+        COMMENTED_RS
+            .replace("friendly", "concise")
+            .replace("successfully", "cleanly")
     );
 
     for args in [
@@ -537,11 +728,63 @@ fn moved_comment_and_string_word_edit() {
         &["--display=side-by-side-show-both"][..],
     ] {
         let out = plain("rs", &lhs, &rhs, args);
-        assert_move_banners(&out);
-        assert!(out.contains(", edited"), "{args:?}:\n{out}");
+        assert!(
+            out.contains("↷ moved to lines 20-28, edited (#1)"),
+            "{args:?}:\n{out}"
+        );
+        assert!(
+            out.contains("↶ moved from lines 1-9, edited (#1)"),
+            "{args:?}:\n{out}"
+        );
+        assert_eq!(out.matches("↷ moved to ").count(), 1, "{args:?}:\n{out}");
+        assert_eq!(out.matches("↶ moved from ").count(), 1, "{args:?}:\n{out}");
 
-        let out = strip_ansi(&colored("rs", &lhs, &rhs, args));
-        assert_move_banners(&out);
+        let col = colored("rs", &lhs, &rhs, args);
+        assert!(
+            has_exact_styled_token(&col, "friendly", &["91", "3", "4"]),
+            "removed comment word missing red+italic+underline ({args:?}):\n{col:?}"
+        );
+        assert!(
+            has_exact_styled_token(&col, "concise", &["92", "3", "4"]),
+            "added comment word missing green+italic+underline ({args:?}):\n{col:?}"
+        );
+        assert!(
+            has_exact_styled_token(&col, "successfully", &["91", "4"]),
+            "removed string word missing red+underline ({args:?}):\n{col:?}"
+        );
+        assert!(
+            has_exact_styled_token(&col, "cleanly", &["92", "4"]),
+            "added string word missing green+underline ({args:?}):\n{col:?}"
+        );
+        assert!(
+            has_styled_token(&col, "Translate", &["96", "3"]),
+            "unchanged moved comment word missing cyan+italic ({args:?}):\n{col:?}"
+        );
+        // `completed` appears only in the edited string literal of `COMMENTED_RS`.
+        assert!(
+            has_styled_token(&col, "completed", &["96"]),
+            "unchanged moved string word missing cyan ({args:?}):\n{col:?}"
+        );
+    }
+
+    let file = json_output("rs", &lhs, &rhs, &[]);
+    assert_eq!(file["moves"].as_array().unwrap().len(), 1, "{file}");
+    let all = json_changes(&file);
+    for novel_word in ["friendly", "concise", "successfully", "cleanly"] {
+        assert!(
+            all.iter()
+                .any(|c| c.get("move_id").is_none() && c["content"] == novel_word),
+            "expected {novel_word:?} to have move_id=None:\n{file}"
+        );
+    }
+    for moved_word in ["Translate", "status", "completed", "problems"] {
+        assert!(
+            all.iter().any(|c| c["move_id"] == 1
+                && c["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(moved_word))),
+            "expected {moved_word:?} to have move_id=1:\n{file}"
+        );
     }
 }
 
@@ -617,14 +860,43 @@ fn inline_display_mode_moves() {
     let (lhs, rhs) = moved_down(&edited_moved_rs());
 
     let out = plain("rs", &lhs, &rhs, &["--display=inline"]);
-    assert_move_banners(&out);
-    assert!(out.contains(", edited (#1)"), "{out}");
+    assert!(out.contains("↷ moved to lines 20-27, edited (#1)"), "{out}");
+    assert!(out.contains("↶ moved from lines 1-7, edited (#1)"), "{out}");
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
 
-    let out = colored("rs", &lhs, &rhs, &["--display=inline"]);
-    assert!(has_cyan(&out), "no cyan for moved code:\n{out:?}");
-    let out = strip_ansi(&out);
-    assert_move_banners(&out);
-    assert!(out.contains(", edited (#1)"), "{out}");
+    // Verify inline banner column aligns with `fn moved_function` on the next line.
+    let lines: Vec<&str> = out.lines().collect();
+    let lhs_b = lines.iter().position(|l| l.contains("↷")).unwrap();
+    let rhs_b = lines.iter().position(|l| l.contains("↶")).unwrap();
+    assert_eq!(
+        lines[lhs_b].find('↷'),
+        lines[lhs_b + 1].find("fn moved_function"),
+        "{out}"
+    );
+    assert_eq!(
+        lines[rhs_b].find('↶'),
+        lines[rhs_b + 1].find("fn moved_function"),
+        "{out}"
+    );
+
+    let col = colored("rs", &lhs, &rhs, &["--display=inline"]);
+    assert!(
+        has_styled_token(&col, "moved_function", &["96"]),
+        "moved code token not styled cyan in inline mode:\n{col:?}"
+    );
+    assert!(
+        has_styled_token(&col, "↷ moved to", &["96", "3"]),
+        "inline move banner not styled cyan+italic:\n{col:?}"
+    );
+    assert!(
+        has_exact_styled_token(&col, "2", &["91"]),
+        "removed edit token not styled red in inline mode:\n{col:?}"
+    );
+    assert!(
+        has_exact_styled_token(&col, "3", &["92"]) && has_styled_token(&col, "-=", &["92"]),
+        "added edit tokens not styled green in inline mode:\n{col:?}"
+    );
 }
 
 #[test]
@@ -635,12 +907,62 @@ fn side_by_side_narrow_terminal_no_panic() {
         COMMENTED_RS.replace("friendly", "concise")
     );
 
+    // Two-column narrow width (40): every non-header line fits <= 40 cols and
+    // banners must wrap onto >= 2 lines while preserving full unwrapped text.
     for color in ["--color=never", "--color=always"] {
-        let out = success_stdout(run("rs", &lhs, &rhs, &[color], &[("DFT_WIDTH", "60")]));
-        let out = strip_ansi(&out);
-        assert!(out.contains("moved to"), "{out}");
-        assert!(out.contains("moved from"), "{out}");
+        let out = success_stdout(run(
+            "rs",
+            &lhs,
+            &rhs,
+            &[color, "--display=side-by-side-show-both"],
+            &[("DFT_WIDTH", "40")],
+        ));
+        let plain = strip_ansi(&out);
+        let lines: Vec<&str> = plain.lines().collect();
+        for line in &lines {
+            if !line.contains(" --- ") {
+                assert!(
+                    line.width() <= 40,
+                    "overflow at width 40 ({color}): {line:?}\n{plain}"
+                );
+            }
+        }
+        let b = lines.iter().position(|l| l.contains("↷")).unwrap();
+        assert!(
+            !lines[b + 1].contains("fn describe_status"),
+            "expected wrapped banner in two-column width 40 ({color}):\n{plain}"
+        );
+        let unwrapped: String = plain.split_whitespace().collect();
+        assert!(
+            unwrapped.contains("↷movedtolines20-28,edited(#1)"),
+            "{plain}"
+        );
+        assert!(
+            unwrapped.contains("↶movedfromlines1-9,edited(#1)"),
+            "{plain}"
+        );
     }
+
+    // Single-column narrow width (24): banner + continuation lines fit <= 24 cols.
+    let sc = success_stdout(run(
+        "rs",
+        &lhs,
+        &rhs,
+        &["--color=never"],
+        &[("DFT_WIDTH", "24")],
+    ));
+    let sc_lines: Vec<&str> = sc.lines().collect();
+    let b = sc_lines.iter().position(|l| l.contains("↷")).unwrap();
+    let mut k = b;
+    while k < sc_lines.len() && !sc_lines[k].contains("fn describe_status") {
+        assert!(
+            sc_lines[k].width() <= 24,
+            "single-column banner overflow: {:?}\n{sc}",
+            sc_lines[k]
+        );
+        k += 1;
+    }
+    assert!(k - b >= 2, "expected single-column banner to wrap:\n{sc}");
 }
 
 #[test]
@@ -649,6 +971,9 @@ fn exit_code_nonzero_for_pure_move() {
 
     let output = run("rs", &lhs, &rhs, &["--exit-code", "--color=never"], &[]);
     assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_move_banners(&stdout);
+    assert!(!stdout.contains(", edited"), "{stdout}");
 
     let output = run("rs", &lhs, &lhs, &["--exit-code", "--color=never"], &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -671,15 +996,11 @@ fn json_output_move_schema_and_ranges() {
         }]),
         "{file}"
     );
-    let changes = json_changes(&file);
-    assert!(changes.iter().any(|c| c["move_id"] == 1), "{file}");
-    assert!(
-        changes
-            .iter()
-            .filter_map(|c| c.get("move_id"))
-            .all(|id| *id == 1),
-        "{file}"
-    );
+    let lhs_changes = json_side_changes(&file, "lhs");
+    let rhs_changes = json_side_changes(&file, "rhs");
+    assert!(!lhs_changes.is_empty() && !rhs_changes.is_empty(), "{file}");
+    assert!(lhs_changes.iter().all(|c| c["move_id"] == 1), "{file}");
+    assert!(rhs_changes.iter().all(|c| c["move_id"] == 1), "{file}");
 
     let (lhs, rhs) = moved_down(&edited_moved_rs());
     let rhs_start = line_of(&rhs, "fn moved_function") - 1;
@@ -692,6 +1013,22 @@ fn json_output_move_schema_and_ranges() {
             "lhs": { "start": lhs_start, "end": lhs_start + 6 },
             "rhs": { "start": rhs_start, "end": rhs_start + 7 },
         }]),
+        "{file}"
+    );
+    let lhs_unmoved: Vec<&str> = json_side_changes(&file, "lhs")
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    let rhs_unmoved: Vec<&str> = json_side_changes(&file, "rhs")
+        .into_iter()
+        .filter(|c| c.get("move_id").is_none())
+        .map(|c| c["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(lhs_unmoved, vec!["2"], "{file}");
+    assert_eq!(rhs_unmoved, vec!["3", "total", "-=", "1", ";"], "{file}");
+    assert!(
+        json_changes(&file).iter().any(|c| c["move_id"] == 1),
         "{file}"
     );
 
@@ -715,11 +1052,10 @@ fn sample_files_slow_and_javascript_real_world() {
         &["--color=never"],
         &[],
     ));
-    assert_eq!(
-        out.matches("↷ moved to").count(),
-        out.matches("↶ moved from").count(),
-        "unbalanced move banners:\n{out}"
-    );
+    assert!(out.contains("↷ moved to lines 357-360 (#1)"), "{out}");
+    assert!(out.contains("↶ moved from lines 17-20 (#1)"), "{out}");
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
 
     for (lhs, rhs) in [
         ("sample_files/load_1.js", "sample_files/load_2.js"),
@@ -739,8 +1075,10 @@ fn sample_files_slow_and_javascript_real_world() {
         &["--color=never"],
         &[],
     ));
-    assert_move_banners(&css);
-    assert!(css.contains(", edited (#1)"), "{css}");
+    assert!(css.contains("↷ moved to lines 7-10, edited (#1)"), "{css}");
+    assert!(css.contains("↶ moved from lines 3-5, edited (#1)"), "{css}");
+    assert_eq!(css.matches("↷ moved to ").count(), 1, "{css}");
+    assert_eq!(css.matches("↶ moved from ").count(), 1, "{css}");
 }
 
 #[test]
@@ -781,8 +1119,13 @@ def beta(items):
 ";
 
     let out = plain("py", lhs, rhs, &[]);
-    assert_move_banners(&out);
-    assert!(out.contains(", edited (#1)"), "{out}");
+    assert!(out.contains("↷ moved to lines 1-6, edited (#1)"), "{out}");
+    assert!(
+        out.contains("↶ moved from lines 11-14, edited (#1)"),
+        "{out}"
+    );
+    assert_eq!(out.matches("↷ moved to ").count(), 1, "{out}");
+    assert_eq!(out.matches("↶ moved from ").count(), 1, "{out}");
 }
 
 #[test]
@@ -801,17 +1144,29 @@ fn copy_and_edit_original_not_a_move() {
 
 #[test]
 fn out_of_order_hunks_context_zero_and_json_no_panic() {
-    // Reordering multiple blocks with edits and context=0 / json used to
-    // panic when hunks fell out of monotonic alignment order.
-    let f1 = r#"fn first_block(items: &[i64]) -> i64 {
-    let mut sum = 0;
-    for x in items {
-        sum += x * 2 + 1;
+    // Two unchanged anchors surrounding a two-sided novel gap with an extra blank
+    // line on LHS forces out-of-order hunks under `--context=0` and JSON (the
+    // LHS hunk advances alignment past the RHS hunk's start row), exercising
+    // out-of-order hunk resolution without panicking or dropping chunks.
+    let anchor_a = r#"fn anchor_a(name: &str, count: usize) -> String {
+    let mut parts = Vec::new();
+    for index in 0..count {
+        parts.push(format!("{}-{}", name, index));
     }
-    sum
+    parts.join(",").to_uppercase()
 }
 "#;
-    let f2 = r#"fn second_block(items: &[i64]) -> i64 {
+    let anchor_b = r#"fn anchor_b(items: &[u32]) -> Option<u32> {
+    let mut best = None;
+    for item in items {
+        if best.map_or(true, |b| *item > b) {
+            best = Some(*item);
+        }
+    }
+    best
+}
+"#;
+    let f1 = r#"fn compute_product(items: &[i64]) -> i64 {
     let mut prod = 1;
     for x in items {
         prod *= x + 3;
@@ -819,29 +1174,88 @@ fn out_of_order_hunks_context_zero_and_json_no_panic() {
     prod
 }
 "#;
-    let f3 = r#"fn third_block(items: &[i64]) -> i64 {
-    let mut count = 0;
-    for x in items {
-        if *x > 10 {
-            count += 1;
-        }
+    let f2 = r#"fn format_status(flag: bool) -> &'static str {
+    if flag {
+        "enabled"
+    } else {
+        "disabled"
     }
-    count
 }
 "#;
-    let lhs = format!("{f1}\n{f2}\n{f3}\n{UNCHANGED_RS}");
-    let rhs = format!(
-        "{}\n{}\n{UNCHANGED_RS}\n{}",
-        f3.replace("10", "20"),
-        f1.replace("2 + 1", "4 + 1"),
-        f2,
-    );
+    let f2_edited = f2.replace("\"disabled\"", "\"paused\"");
+    let lhs = format!("{f1}\n{anchor_a}\n\n{f2}\n{anchor_b}");
+    let rhs = format!("{anchor_a}\n{f1}\n{anchor_b}\n{f2_edited}");
 
-    let out = plain("rs", &lhs, &rhs, &["--context=0"]);
-    assert_move_banners(&out);
+    for args in [&["--context=0"][..], &[][..]] {
+        let out = plain("rs", &lhs, &rhs, args);
+        assert!(
+            out.contains("↷ moved to lines 9-15 (#1)"),
+            "{args:?}:\n{out}"
+        );
+        assert!(
+            out.contains("↶ moved from lines 1-7 (#1)"),
+            "{args:?}:\n{out}"
+        );
+        assert!(
+            out.contains("↷ moved to lines 27-33, edited (#2)"),
+            "{args:?}:\n{out}"
+        );
+        assert!(
+            out.contains("↶ moved from lines 18-24, edited (#2)"),
+            "{args:?}:\n{out}"
+        );
+        assert_eq!(out.matches("↷ moved to ").count(), 2, "{args:?}:\n{out}");
+        assert_eq!(out.matches("↶ moved from ").count(), 2, "{args:?}:\n{out}");
+    }
+
     let file = json_output("rs", &lhs, &rhs, &[]);
+    assert_eq!(
+        file["moves"],
+        json!([
+            {"id": 1, "edited": false, "lhs": {"start": 0, "end": 6}, "rhs": {"start": 8, "end": 14}},
+            {"id": 2, "edited": true, "lhs": {"start": 17, "end": 23}, "rhs": {"start": 26, "end": 32}},
+        ]),
+        "{file}"
+    );
+    let chunks = file["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 4, "{file}");
     assert!(
-        file["moves"].as_array().is_some_and(|m| !m.is_empty()),
+        chunks.iter().all(|c| !c.as_array().unwrap().is_empty()),
+        "{file}"
+    );
+    let fallback_chunk = chunks[2].as_array().unwrap();
+    assert_eq!(fallback_chunk.len(), 7, "{file}");
+    assert_eq!(fallback_chunk[0]["rhs"]["line_number"], 8, "{file}");
+    assert_eq!(
+        fallback_chunk.last().unwrap()["rhs"]["line_number"],
+        14,
+        "{file}"
+    );
+    assert!(
+        fallback_chunk[0]["rhs"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "compute_product"),
+        "{file}"
+    );
+    let rhs_changes = json_side_changes(&file, "rhs");
+    assert!(
+        rhs_changes
+            .iter()
+            .any(|c| c["move_id"] == 1 && c["content"] == "compute_product"),
+        "{file}"
+    );
+    assert!(
+        rhs_changes
+            .iter()
+            .any(|c| c["move_id"] == 2 && c["content"] == "format_status"),
+        "{file}"
+    );
+    assert!(
+        rhs_changes
+            .iter()
+            .any(|c| c.get("move_id").is_none() && c["content"] == "\"paused\""),
         "{file}"
     );
 }
@@ -849,18 +1263,39 @@ fn out_of_order_hunks_context_zero_and_json_no_panic() {
 #[test]
 fn light_background_move_colors() {
     let (lhs, rhs) = moved_down(MOVED_RS);
-    let out = colored("rs", &lhs, &rhs, &["--background=light"]);
-    // Light background uses normal cyan (SGR 36), not bright cyan (96).
-    assert!(has_sgr(&out, &["36"]), "missing light-mode cyan:\n{out:?}");
-    let clean = strip_ansi(&out);
-    assert_move_banners(&clean);
+    let light = colored("rs", &lhs, &rhs, &["--background=light"]);
+    // Light background uses normal cyan (SGR 36), never bright cyan (96),
+    // on both move banners and moved code tokens.
+    assert!(
+        !has_sgr(&light, &["96"]),
+        "unexpected bright cyan in light mode:\n{light:?}"
+    );
+    assert!(
+        has_styled_token(&light, "↷ moved to", &["36", "3"]),
+        "missing light cyan+italic banner:\n{light:?}"
+    );
+    assert!(
+        has_styled_token(&light, "moved_function", &["36"]),
+        "missing light cyan on moved code token:\n{light:?}"
+    );
+    assert_move_banners(&strip_ansi(&light));
+
+    let dark = colored("rs", &lhs, &rhs, &["--background=dark"]);
+    assert!(
+        !has_sgr(&dark, &["36"]),
+        "unexpected normal cyan in dark mode:\n{dark:?}"
+    );
+    assert!(
+        has_styled_token(&dark, "moved_function", &["96"]),
+        "missing dark bright-cyan on moved code token:\n{dark:?}"
+    );
 }
 
 #[test]
 fn move_spanning_multiple_hunks_announced_once() {
     // A long run of blank lines inside a moved function splits each side's
-    // moved body across separate hunks; the banner must still appear only once
-    // per side across hunks.
+    // moved body across separate hunks (2 on LHS + 2 on RHS = 4 total); the
+    // banner must still appear only once per side across hunks.
     let split_fn = "fn big_moved(items: &[i64]) -> i64 {\n    let mut total = items.len() as i64;\n\n\n\n\n\n\n\n\n    total += 1;\n    total\n}\n";
     let lhs = format!("{split_fn}\n{UNCHANGED_RS}");
     let rhs = format!("{UNCHANGED_RS}\n{split_fn}");
@@ -868,8 +1303,30 @@ fn move_spanning_multiple_hunks_announced_once() {
     for args in [&[][..], &["--display=inline"][..], &["--context=0"][..]] {
         let out = plain("rs", &lhs, &rhs, args);
         assert!(
-            out.matches(" --- ").count() >= 3,
-            "expected move to span >= 3 hunks for {args:?}:\n{out}"
+            out.contains(" --- 1/4 --- ") && out.contains(" --- 4/4 --- "),
+            "expected 4 hunks (2 per side) for {args:?}:\n{out}"
+        );
+        let hunks: Vec<&str> = out.split(" --- Rust").collect();
+        assert_eq!(
+            hunks.len(),
+            5,
+            "expected 4 hunk headers for {args:?}:\n{out}"
+        );
+        assert!(
+            hunks[1].contains("fn big_moved") && !hunks[1].contains("total += 1;"),
+            "{out}"
+        );
+        assert!(
+            hunks[2].contains("total += 1;") && !hunks[2].contains("fn big_moved"),
+            "{out}"
+        );
+        assert!(
+            hunks[3].contains("fn big_moved") && !hunks[3].contains("total += 1;"),
+            "{out}"
+        );
+        assert!(
+            hunks[4].contains("total += 1;") && !hunks[4].contains("fn big_moved"),
+            "{out}"
         );
         assert_eq!(out.matches("↷ moved to ").count(), 1, "{args:?}:\n{out}");
         assert_eq!(out.matches("↶ moved from ").count(), 1, "{args:?}:\n{out}");
