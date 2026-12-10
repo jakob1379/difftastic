@@ -636,44 +636,50 @@ impl<'a> Matcher<'a> {
             (1.0 + cid_size[&cid].min(12) as f64) / (1.0 + freq[&cid] as f64)
         };
 
-        let unchanged_lines = |ix: &SideIndex<'a>| -> DftHashSet<u32> {
-            let mut lines = DftHashSet::default();
-            for &node in &ix.nodes {
-                if !matches!(change_map.get(node), Some(ChangeKind::Unchanged(_))) {
-                    continue;
-                }
-                match node {
-                    Syntax::Atom { position, kind, .. } if *kind != AtomKind::CanIgnore => {
-                        for span in position {
-                            lines.insert(span.line.0);
-                        }
+        let count_unchanged_spans =
+            |nodes: &[&'a Syntax<'a>], counts: &mut DftHashMap<u32, usize>| {
+                for &node in nodes {
+                    if !matches!(change_map.get(node), Some(ChangeKind::Unchanged(_))) {
+                        continue;
                     }
-                    Syntax::List {
-                        open_position,
-                        close_position,
-                        ..
-                    } => {
-                        for span in open_position.iter().chain(close_position) {
-                            lines.insert(span.line.0);
+                    match node {
+                        Syntax::Atom { position, kind, .. } if *kind != AtomKind::CanIgnore => {
+                            for span in position {
+                                *counts.entry(span.line.0).or_default() += 1;
+                            }
                         }
+                        Syntax::List {
+                            open_position,
+                            close_position,
+                            ..
+                        } => {
+                            for span in open_position.iter().chain(close_position) {
+                                *counts.entry(span.line.0).or_default() += 1;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            lines
-        };
-        let lhs_unchanged_lines = unchanged_lines(&self.lhs);
-        let rhs_unchanged_lines = unchanged_lines(&self.rhs);
+            };
+        let mut lhs_unchanged_counts = DftHashMap::default();
+        count_unchanged_spans(&self.lhs.nodes, &mut lhs_unchanged_counts);
+        let mut rhs_unchanged_counts = DftHashMap::default();
+        count_unchanged_spans(&self.rhs.nodes, &mut rhs_unchanged_counts);
 
         let bags = |ix: &SideIndex<'a>,
-                    side_unchanged_lines: &DftHashSet<u32>|
+                    side_unchanged_counts: &DftHashMap<u32, usize>|
          -> Vec<(usize, DftHashMap<ContentId, u32>, f64)> {
             let mut work = 0;
             let mut res = vec![];
             for i in Self::candidates(ix, false) {
-                if !matches!(ix.nodes[i], Syntax::List { .. })
-                    || ix.owner[i].is_some()
-                    || Self::is_unchanged_container(ix, i, change_map)
+                if !matches!(ix.nodes[i], Syntax::List { .. }) || ix.owner[i].is_some() {
+                    continue;
+                }
+                work += ix.end[i] - i;
+                if work > MAX_BAG_WORK {
+                    break;
+                }
+                if Self::is_unchanged_container(ix, i, change_map)
                     || !is_significant(&[ix.nodes[i]])
                 {
                     continue;
@@ -681,14 +687,21 @@ impl<'a> Matcher<'a> {
                 // Skip single-line inline sub-expressions inside an otherwise
                 // unchanged line (e.g. a call argument replaced by a helper):
                 // line-level move banners above such lines mislead readers.
+                // Only count unchanged tokens *outside* this candidate so a
+                // moved one-line block with a scattered unchanged descendant
+                // is still eligible.
                 if let Some((start, end)) = ix.lines[i] {
-                    if start == end && side_unchanged_lines.contains(&start) {
-                        continue;
+                    if start == end {
+                        let total_on_line = side_unchanged_counts.get(&start).copied().unwrap_or(0);
+                        if total_on_line > 0 {
+                            let mut inside_counts = DftHashMap::default();
+                            count_unchanged_spans(&ix.nodes[i..ix.end[i]], &mut inside_counts);
+                            let inside_on_line = inside_counts.get(&start).copied().unwrap_or(0);
+                            if total_on_line > inside_on_line {
+                                continue;
+                            }
+                        }
                     }
-                }
-                work += ix.end[i] - i;
-                if work > MAX_BAG_WORK {
-                    break;
                 }
                 let mut bag: DftHashMap<ContentId, u32> = DftHashMap::default();
                 for node in &ix.nodes[i + 1..ix.end[i]] {
@@ -711,8 +724,8 @@ impl<'a> Matcher<'a> {
             }
             res
         };
-        let lhs_bags = bags(&self.lhs, &lhs_unchanged_lines);
-        let rhs_bags = bags(&self.rhs, &rhs_unchanged_lines);
+        let lhs_bags = bags(&self.lhs, &lhs_unchanged_counts);
+        let rhs_bags = bags(&self.rhs, &rhs_unchanged_counts);
 
         let mut anchors: DftHashMap<ContentId, Vec<usize>> = DftHashMap::default();
         for (j, (_, bag, _)) in rhs_bags.iter().enumerate() {
@@ -1066,6 +1079,10 @@ pub(crate) fn mark_moves<'a>(
     change_map: &mut ChangeMap<'a>,
     graph_limit: usize,
 ) -> Vec<MoveGroup> {
+    if lhs.is_empty() || rhs.is_empty() {
+        return vec![];
+    }
+
     let mut matcher = Matcher {
         lhs: SideIndex::new(lhs, change_map),
         rhs: SideIndex::new(rhs, change_map),
@@ -1572,8 +1589,6 @@ mod inner {
         let kind = MatchKind::Moved {
             highlight: crate::parse::syntax::TokenKind::Delimiter,
             move_id: 1,
-            self_pos: vec![],
-            opposite_pos: vec![],
         };
         assert!(kind.is_novel());
     }

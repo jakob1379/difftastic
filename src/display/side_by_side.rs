@@ -644,7 +644,7 @@ fn render_to<W: Write>(
     let mut lhs_max_visible_line = 1.into();
     let mut rhs_max_visible_line = 1.into();
 
-    if let Some(hunk) = hunks.last() {
+    for hunk in hunks {
         let (start_i, end_i) = matched_lines_indexes_for_hunk(
             full_matched_lines,
             hunk,
@@ -652,15 +652,23 @@ fn render_to<W: Write>(
         );
         let aligned_lines = &full_matched_lines[start_i..end_i];
 
+        let mut hunk_lhs_max = None;
+        let mut hunk_rhs_max = None;
         for (lhs_line_num, rhs_line_num) in aligned_lines.iter().rev() {
-            if let Some(lhs_line_num) = *lhs_line_num {
-                lhs_max_visible_line = max(lhs_max_visible_line, lhs_line_num);
+            if hunk_lhs_max.is_none() {
+                if let Some(lhs_line_num) = *lhs_line_num {
+                    hunk_lhs_max = Some(lhs_line_num);
+                    lhs_max_visible_line = max(lhs_max_visible_line, lhs_line_num);
+                }
             }
-            if let Some(rhs_line_num) = *rhs_line_num {
-                rhs_max_visible_line = max(rhs_max_visible_line, rhs_line_num);
+            if hunk_rhs_max.is_none() {
+                if let Some(rhs_line_num) = *rhs_line_num {
+                    hunk_rhs_max = Some(rhs_line_num);
+                    rhs_max_visible_line = max(rhs_max_visible_line, rhs_line_num);
+                }
             }
 
-            if lhs_max_visible_line > 1.into() && rhs_max_visible_line > 1.into() {
+            if hunk_lhs_max.is_some() && hunk_rhs_max.is_some() {
                 break;
             }
         }

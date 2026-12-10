@@ -217,7 +217,7 @@ fn hunk_line_style(
     }
 }
 
-/// Banners for move groups starting at `line` that haven't been
+/// Banners for move groups containing `line` that haven't been
 /// announced yet, indented to the code column.
 fn move_banners(
     moves: &[MoveGroup],

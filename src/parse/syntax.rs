@@ -721,13 +721,11 @@ pub(crate) enum MatchKind {
     /// ignoring comments for diffing).
     Ignored { highlight: TokenKind },
     /// A token that is unchanged but has moved relative to the
-    /// surrounding code. Display code must not use `opposite_pos` for
-    /// line alignment, as moves are not monotonic.
+    /// surrounding code. Excluded from line alignment, as moves are
+    /// not monotonic.
     Moved {
         highlight: TokenKind,
         move_id: MoveId,
-        self_pos: Vec<SingleLineSpan>,
-        opposite_pos: Vec<SingleLineSpan>,
     },
 }
 
@@ -938,24 +936,29 @@ impl MatchedPos {
                 Self::new(replaced, highlight, &pos, is_close_delim)
                     .into_iter()
                     .map(|mp| match mp.kind {
-                        MatchKind::UnchangedPartOfNovelItem {
-                            highlight,
-                            self_pos,
-                            opposite_pos,
-                        } => Self {
-                            kind: MatchKind::Moved {
-                                highlight,
-                                move_id,
-                                self_pos: vec![self_pos],
-                                opposite_pos,
-                            },
+                        MatchKind::UnchangedPartOfNovelItem { highlight, .. } => Self {
+                            kind: MatchKind::Moved { highlight, move_id },
                             pos: mp.pos,
                         },
                         _ => mp,
                     })
                     .collect()
             }
-            Unchanged(opposite) | Moved(opposite, _) => {
+            Moved(_, move_id) => {
+                let kind = MatchKind::Moved { highlight, move_id };
+                let mut mps = vec![];
+                for line_pos in &pos {
+                    if pos.len() == 1 && line_pos.start_col == line_pos.end_col {
+                        continue;
+                    }
+                    mps.push(Self {
+                        kind: kind.clone(),
+                        pos: *line_pos,
+                    });
+                }
+                mps
+            }
+            Unchanged(opposite) => {
                 let opposite_pos = match opposite {
                     List {
                         open_position,
@@ -972,18 +975,10 @@ impl MatchedPos {
                 };
 
                 let opposite_pos_len = opposite_pos.len();
-                let kind = match ck {
-                    Moved(_, move_id) => MatchKind::Moved {
-                        highlight,
-                        move_id,
-                        self_pos: pos.to_vec(),
-                        opposite_pos,
-                    },
-                    _ => MatchKind::UnchangedToken {
-                        highlight,
-                        self_pos: pos.to_vec(),
-                        opposite_pos,
-                    },
+                let kind = MatchKind::UnchangedToken {
+                    highlight,
+                    self_pos: pos.to_vec(),
+                    opposite_pos,
                 };
 
                 // Create a MatchedPos for every line that `pos` covers.
