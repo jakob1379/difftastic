@@ -73,6 +73,7 @@ pub(crate) struct DiffOptions {
     pub(crate) check_only: bool,
     pub(crate) ignore_comments: bool,
     pub(crate) strip_cr: bool,
+    pub(crate) detect_moves: bool,
 }
 
 impl Default for DiffOptions {
@@ -84,6 +85,7 @@ impl Default for DiffOptions {
             check_only: false,
             ignore_comments: false,
             strip_cr: false,
+            detect_moves: true,
         }
     }
 }
@@ -268,6 +270,15 @@ json: Output the results as a machine-readable JSON array with an element per fi
                 .default_value("on")
                 .action(ArgAction::Set)
                 .help("Remove any carriage return characters before diffing. This can be helpful when dealing with files on Windows that contain CRLF, i.e. `\\r\\n`.\n\nWhen disabled, difftastic will consider multiline string literals (in code) or multiline text (e.g. in HTML) to differ if the two input files have different line endings.")
+        )
+        .arg(
+            Arg::new("detect-moves").long("detect-moves")
+                .value_name("on/off")
+                .env("DFT_DETECT_MOVES")
+                .value_parser(["on", "off"])
+                .default_value("on")
+                .action(ArgAction::Set)
+                .help("Detect code that has moved, rather than showing it as a deletion and an addition.")
         )
         .arg(
             Arg::new("check-only").long("check-only")
@@ -867,6 +878,11 @@ pub(crate) fn parse_args() -> Mode {
 
     let strip_cr = matches.get_one::<String>("strip-cr").map(|s| s.as_str()) == Some("on");
 
+    let detect_moves = matches
+        .get_one::<String>("detect-moves")
+        .map(|s| s.as_str())
+        == Some("on");
+
     let check_only = matches.get_flag("check-only");
 
     let diff_options = DiffOptions {
@@ -876,6 +892,7 @@ pub(crate) fn parse_args() -> Mode {
         check_only,
         ignore_comments,
         strip_cr,
+        detect_moves,
     };
 
     let args = matches

@@ -49,6 +49,10 @@ OPTIONS
 
 : The number of contextual lines to show around changed lines.
 
+**\-\-detect-moves** _on/off_
+
+: Detect and highlight code that has been moved within a file, including moved blocks with inner edits.
+
 **\-\-display** _MODE_
 
 : Display mode for showing results.

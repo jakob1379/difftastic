@@ -438,6 +438,7 @@ fn diff_file(
                 rhs_src: FileContent::Binary,
                 lhs_positions: vec![],
                 rhs_positions: vec![],
+                moves: vec![],
                 hunks: vec![],
                 has_byte_changes,
                 has_syntactic_changes: false,
@@ -596,6 +597,7 @@ fn check_only_text(
         rhs_src: FileContent::Text(rhs_src.into()),
         lhs_positions: vec![],
         rhs_positions: vec![],
+        moves: vec![],
         hunks: vec![],
         has_byte_changes,
         has_syntactic_changes: lhs_src != rhs_src,
@@ -637,13 +639,14 @@ fn diff_file_content(
             rhs_src: FileContent::Text("".into()),
             lhs_positions: vec![],
             rhs_positions: vec![],
+            moves: vec![],
             hunks: vec![],
             has_byte_changes: None,
             has_syntactic_changes: false,
         };
     }
 
-    let (file_format, lhs_positions, rhs_positions) = match lang_config {
+    let (file_format, lhs_positions, rhs_positions, moves) = match lang_config {
         None => {
             let file_format = FileFormat::PlainText;
             if diff_options.check_only {
@@ -651,7 +654,7 @@ fn diff_file_content(
             }
 
             let (lhs_positions, rhs_positions) = line_parser::change_positions(lhs_src, rhs_src);
-            (file_format, lhs_positions, rhs_positions)
+            (file_format, lhs_positions, rhs_positions, vec![])
         }
         Some((language, lang_config)) => {
             let arena = Arena::new();
@@ -684,6 +687,7 @@ fn diff_file_content(
                                     rhs_src: FileContent::Text(rhs_src.to_owned()),
                                     lhs_positions: vec![],
                                     rhs_positions: vec![],
+                                    moves: vec![],
                                     hunks: vec![],
                                     has_byte_changes,
                                     has_syntactic_changes,
@@ -726,10 +730,23 @@ fn diff_file_content(
                                     },
                                     lhs_positions,
                                     rhs_positions,
+                                    vec![],
                                 )
                             } else {
                                 fix_all_sliders(language, &lhs, &mut change_map);
                                 fix_all_sliders(language, &rhs, &mut change_map);
+
+                                let moves = if diff_options.detect_moves {
+                                    diff::moves::mark_moves(
+                                        language,
+                                        &lhs,
+                                        &rhs,
+                                        &mut change_map,
+                                        diff_options.graph_limit,
+                                    )
+                                } else {
+                                    vec![]
+                                };
 
                                 let mut lhs_positions = syntax::change_positions(&lhs, &change_map);
                                 let mut rhs_positions = syntax::change_positions(&rhs, &change_map);
@@ -748,6 +765,7 @@ fn diff_file_content(
                                     FileFormat::SupportedLanguage(language),
                                     lhs_positions,
                                     rhs_positions,
+                                    moves,
                                 )
                             }
                         }
@@ -792,7 +810,7 @@ fn diff_file_content(
 
                             let (lhs_positions, rhs_positions) =
                                 line_parser::change_positions(lhs_src, rhs_src);
-                            (file_format, lhs_positions, rhs_positions)
+                            (file_format, lhs_positions, rhs_positions, vec![])
                         }
                     }
                 }
@@ -817,7 +835,7 @@ fn diff_file_content(
 
                     let (lhs_positions, rhs_positions) =
                         line_parser::change_positions(lhs_src, rhs_src);
-                    (file_format, lhs_positions, rhs_positions)
+                    (file_format, lhs_positions, rhs_positions, vec![])
                 }
             }
         }
@@ -851,6 +869,7 @@ fn diff_file_content(
         rhs_src: FileContent::Text(rhs_src.to_owned()),
         lhs_positions,
         rhs_positions,
+        moves,
         hunks,
         has_byte_changes,
         has_syntactic_changes,
@@ -972,6 +991,7 @@ fn print_diff_result(display_options: &DisplayOptions, summary: &DiffResult) {
                         &summary.display_path,
                         &summary.extra_info,
                         &summary.file_format,
+                        &summary.moves,
                     );
                 }
                 DisplayMode::SideBySide | DisplayMode::SideBySideShowBoth => {
@@ -985,6 +1005,7 @@ fn print_diff_result(display_options: &DisplayOptions, summary: &DiffResult) {
                         rhs_src,
                         &summary.lhs_positions,
                         &summary.rhs_positions,
+                        &summary.moves,
                     );
                 }
                 DisplayMode::Json => unreachable!(),

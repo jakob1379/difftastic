@@ -1,5 +1,6 @@
 //! Data types that track the change state for syntax nodes.
 
+use crate::diff::moves::MoveId;
 use crate::hash::DftHashMap;
 use crate::parse::syntax::{AtomKind, Syntax, SyntaxId};
 
@@ -18,6 +19,11 @@ pub(crate) enum ChangeKind<'a> {
     ReplacedComment(&'a Syntax<'a>, &'a Syntax<'a>),
     ReplacedString(&'a Syntax<'a>, &'a Syntax<'a>),
     Novel,
+    /// This node is unchanged, but it has moved to a different
+    /// position relative to the surrounding code.
+    Moved(&'a Syntax<'a>, MoveId),
+    MovedReplacedComment(&'a Syntax<'a>, &'a Syntax<'a>, MoveId),
+    MovedReplacedString(&'a Syntax<'a>, &'a Syntax<'a>, MoveId),
 }
 
 #[derive(Debug, Default)]
@@ -40,7 +46,29 @@ pub(crate) fn insert_deep_unchanged<'a>(
     opposite_node: &'a Syntax<'a>,
     change_map: &mut ChangeMap<'a>,
 ) {
-    change_map.insert(node, ChangeKind::Unchanged(opposite_node));
+    insert_deep_with(node, opposite_node, change_map, &|opposite| {
+        ChangeKind::Unchanged(opposite)
+    });
+}
+
+pub(crate) fn insert_deep_moved<'a>(
+    node: &'a Syntax<'a>,
+    opposite_node: &'a Syntax<'a>,
+    move_id: MoveId,
+    change_map: &mut ChangeMap<'a>,
+) {
+    insert_deep_with(node, opposite_node, change_map, &|opposite| {
+        ChangeKind::Moved(opposite, move_id)
+    });
+}
+
+fn insert_deep_with<'a>(
+    node: &'a Syntax<'a>,
+    opposite_node: &'a Syntax<'a>,
+    change_map: &mut ChangeMap<'a>,
+    make: &dyn Fn(&'a Syntax<'a>) -> ChangeKind<'a>,
+) {
+    change_map.insert(node, make(opposite_node));
 
     match (node, opposite_node) {
         (
@@ -54,7 +82,7 @@ pub(crate) fn insert_deep_unchanged<'a>(
             },
         ) => {
             for (child, opposite_child) in node_children.iter().zip(opposite_children) {
-                insert_deep_unchanged(child, opposite_child, change_map);
+                insert_deep_with(child, opposite_child, change_map, make);
             }
 
             // If node_children or opposite_children ends with IgnoredPunctuation, the

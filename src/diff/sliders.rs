@@ -140,6 +140,7 @@ fn fix_nested_slider_prefer_outer<'a>(node: &'a Syntax<'a>, change_map: &mut Cha
                 }
             }
             ReplacedComment(_, _) | ReplacedString(_, _) | Novel | IgnoredPunctuation => {}
+            Moved(..) | MovedReplacedComment(..) | MovedReplacedString(..) => {}
         }
 
         for child in children {
@@ -160,6 +161,7 @@ fn fix_nested_slider_prefer_inner<'a>(node: &'a Syntax<'a>, change_map: &mut Cha
             Unchanged(_) => {}
             ReplacedComment(_, _) | ReplacedString(_, _) => {}
             IgnoredPunctuation => {}
+            Moved(..) | MovedReplacedComment(..) | MovedReplacedString(..) => {}
             Novel => {
                 let mut found_unchanged = vec![];
                 unchanged_descendants(children, &mut found_unchanged, change_map);
@@ -199,6 +201,7 @@ fn unchanged_descendants<'a>(
                 }
             }
             IgnoredPunctuation => {}
+            Moved(..) | MovedReplacedComment(..) | MovedReplacedString(..) => {}
         }
     }
 }
@@ -385,7 +388,11 @@ fn novel_regions_after_unchanged<'a>(
                     region = Some(r);
                 }
             }
-            ReplacedComment(_, _) | ReplacedString(_, _) => {
+            ReplacedComment(_, _)
+            | ReplacedString(_, _)
+            | Moved(..)
+            | MovedReplacedComment(..)
+            | MovedReplacedString(..) => {
                 // Could have just finished a novel region.
                 if let Some(region) = region {
                     regions.push(region);
@@ -434,7 +441,11 @@ fn novel_regions_before_unchanged<'a>(
                 r.push(i);
                 region = Some(r);
             }
-            ReplacedComment(_, _) | ReplacedString(_, _) => {
+            ReplacedComment(_, _)
+            | ReplacedString(_, _)
+            | Moved(..)
+            | MovedReplacedComment(..)
+            | MovedReplacedString(..) => {
                 region = None;
             }
             IgnoredPunctuation => {}

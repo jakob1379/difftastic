@@ -1,16 +1,21 @@
 //! Side-by-side (two column) display of diffs.
 
 use std::cmp::{max, min};
+use std::io::{self, Write};
 
 use line_numbers::{LineNumber, SingleLineSpan};
 use owo_colors::{OwoColorize, Style};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::constants::Side;
+use crate::diff::moves::{MoveGroup, MoveId};
 use crate::display::context::all_matched_lines_filled;
-use crate::display::hunks::{matched_lines_indexes_for_hunk, Hunk};
+use crate::display::hunks::{
+    matched_lines_indexes_for_hunk, try_matched_lines_indexes_for_hunk, Hunk,
+};
 use crate::display::style::{
-    self, apply_colors, apply_line_number_color, color_positions, novel_style, replace_tabs,
-    split_and_apply, width_respecting_tabs, BackgroundColor,
+    self, apply_colors, apply_line_number_style, color_positions, novel_style, replace_tabs,
+    split_and_apply, width_respecting_tabs, BackgroundColor, LineNumberStyle,
 };
 use crate::hash::{DftHashMap, DftHashSet};
 use crate::lines::{format_line_num, format_line_num_padded, split_on_newlines};
@@ -115,15 +120,15 @@ fn display_line_nums(
     rhs_line_num: Option<LineNumber>,
     source_dims: &SourceDimensions,
     display_options: &DisplayOptions,
-    lhs_has_novel: bool,
-    rhs_has_novel: bool,
+    lhs_style: LineNumberStyle,
+    rhs_style: LineNumberStyle,
     prev_lhs_line_num: Option<LineNumber>,
     prev_rhs_line_num: Option<LineNumber>,
 ) -> (String, String) {
     let display_lhs_line_num: String = match lhs_line_num {
         Some(line_num) => {
             let s = format_line_num_padded(line_num, source_dims.lhs_line_nums_width);
-            apply_line_number_color(&s, lhs_has_novel, Side::Left, display_options)
+            apply_line_number_style(&s, lhs_style, Side::Left, display_options)
         }
         None => format_missing_line_num(
             prev_lhs_line_num.unwrap_or_else(|| 1.into()),
@@ -136,7 +141,7 @@ fn display_line_nums(
     let display_rhs_line_num: String = match rhs_line_num {
         Some(line_num) => {
             let s = format_line_num_padded(line_num, source_dims.rhs_line_nums_width);
-            apply_line_number_color(&s, rhs_has_novel, Side::Right, display_options)
+            apply_line_number_style(&s, rhs_style, Side::Right, display_options)
         }
         None => format_missing_line_num(
             prev_rhs_line_num.unwrap_or_else(|| 1.into()),
@@ -434,7 +439,75 @@ pub(crate) fn print(
     rhs_src: &str,
     lhs_mps: &[MatchedPos],
     rhs_mps: &[MatchedPos],
+    moves: &[MoveGroup],
 ) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(err) = render_to(
+        &mut handle,
+        hunks,
+        display_options,
+        display_path,
+        old_path,
+        file_format,
+        lhs_src,
+        rhs_src,
+        lhs_mps,
+        rhs_mps,
+        moves,
+    ) {
+        if err.kind() != io::ErrorKind::BrokenPipe {
+            panic!("failed to write to stdout: {}", err);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn render(
+    hunks: &[Hunk],
+    display_options: &DisplayOptions,
+    display_path: &str,
+    old_path: Option<&String>,
+    file_format: &FileFormat,
+    lhs_src: &str,
+    rhs_src: &str,
+    lhs_mps: &[MatchedPos],
+    rhs_mps: &[MatchedPos],
+    moves: &[MoveGroup],
+) -> String {
+    let mut buf = Vec::new();
+    render_to(
+        &mut buf,
+        hunks,
+        display_options,
+        display_path,
+        old_path,
+        file_format,
+        lhs_src,
+        rhs_src,
+        lhs_mps,
+        rhs_mps,
+        moves,
+    )
+    .unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_to<W: Write>(
+    out: &mut W,
+    hunks: &[Hunk],
+    display_options: &DisplayOptions,
+    display_path: &str,
+    old_path: Option<&String>,
+    file_format: &FileFormat,
+    lhs_src: &str,
+    rhs_src: &str,
+    lhs_mps: &[MatchedPos],
+    rhs_mps: &[MatchedPos],
+    moves: &[MoveGroup],
+) -> io::Result<()> {
     let (lhs_content_max_width, rhs_content_max_width) = visible_content_max_display_width(
         lhs_src,
         rhs_src,
@@ -442,6 +515,15 @@ pub(crate) fn print(
         display_options.num_context_lines,
         display_options.tab_width,
     );
+    let banner_max_width = |side: Side| {
+        moves
+            .iter()
+            .map(|g| style::format_move_banner(side, g).width())
+            .max()
+            .unwrap_or(0)
+    };
+    let lhs_content_max_width = max(lhs_content_max_width, banner_max_width(Side::Left));
+    let rhs_content_max_width = max(rhs_content_max_width, banner_max_width(Side::Right));
 
     let (lhs_colored_lines, rhs_colored_lines) = if display_options.use_color {
         (
@@ -498,10 +580,10 @@ pub(crate) fn print(
             Side::Right,
             display_options,
         ) {
-            print!("{}", line);
+            write!(out, "{}", line)?;
         }
-        println!();
-        return;
+        writeln!(out)?;
+        return Ok(());
     }
     if rhs_src.is_empty()
         && !matches!(
@@ -517,10 +599,10 @@ pub(crate) fn print(
             Side::Left,
             display_options,
         ) {
-            print!("{}", line);
+            write!(out, "{}", line)?;
         }
-        println!();
-        return;
+        writeln!(out)?;
+        return Ok(());
     }
 
     // TODO: this is largely duplicating the `apply_colors` logic.
@@ -537,6 +619,10 @@ pub(crate) fn print(
     };
 
     let (lhs_lines_with_novel, rhs_lines_with_novel) = lines_with_novel(lhs_mps, rhs_mps);
+    let lhs_line_styles = style::line_number_styles(lhs_mps);
+    let rhs_line_styles = style::line_number_styles(rhs_mps);
+    let mut announced_lhs: DftHashSet<MoveId> = DftHashSet::default();
+    let mut announced_rhs: DftHashSet<MoveId> = DftHashSet::default();
 
     let mut prev_lhs_line_num = None;
     let mut prev_rhs_line_num = None;
@@ -552,18 +638,19 @@ pub(crate) fn print(
     }
 
     let matched_lines = all_matched_lines_filled(lhs_mps, rhs_mps, &lhs_lines, &rhs_lines);
-    let mut matched_lines_to_print = &matched_lines[..];
+    let full_matched_lines = &matched_lines[..];
+    let mut matched_lines_offset = 0;
 
     let mut lhs_max_visible_line = 1.into();
     let mut rhs_max_visible_line = 1.into();
 
     if let Some(hunk) = hunks.last() {
         let (start_i, end_i) = matched_lines_indexes_for_hunk(
-            matched_lines_to_print,
+            full_matched_lines,
             hunk,
             display_options.num_context_lines as usize,
         );
-        let aligned_lines = &matched_lines_to_print[start_i..end_i];
+        let aligned_lines = &full_matched_lines[start_i..end_i];
 
         for (lhs_line_num, rhs_line_num) in aligned_lines.iter().rev() {
             if let Some(lhs_line_num) = *lhs_line_num {
@@ -602,7 +689,8 @@ pub(crate) fn print(
     );
 
     for (i, hunk) in hunks.iter().enumerate() {
-        println!(
+        writeln!(
+            out,
             "{}",
             style::header(
                 display_path,
@@ -612,20 +700,26 @@ pub(crate) fn print(
                 file_format,
                 display_options
             )
-        );
+        )?;
 
-        let (start_i, end_i) = matched_lines_indexes_for_hunk(
-            matched_lines_to_print,
+        // Try searching from `matched_lines_offset` first (fast path on large
+        // in-order textual diffs), falling back to the full slice if hunks are
+        // out of monotonic alignment order (e.g. due to moved code).
+        let num_ctx = display_options.num_context_lines as usize;
+        let aligned_lines = if let Some((start_i, end_i)) = try_matched_lines_indexes_for_hunk(
+            &full_matched_lines[matched_lines_offset..],
             hunk,
-            display_options.num_context_lines as usize,
-        );
-        let aligned_lines = &matched_lines_to_print[start_i..end_i];
-        // We iterate through hunks in order, so we know the next hunk
-        // must appear after start_i. This makes
-        // `matched_lines_indexes_for_hunk` faster on later
-        // iterations, and this function is hot on large textual
-        // diffs.
-        matched_lines_to_print = &matched_lines_to_print[start_i..];
+            num_ctx,
+        ) {
+            let slice =
+                &full_matched_lines[matched_lines_offset + start_i..matched_lines_offset + end_i];
+            matched_lines_offset += start_i;
+            slice
+        } else {
+            let (start_i, end_i) =
+                matched_lines_indexes_for_hunk(full_matched_lines, hunk, num_ctx);
+            &full_matched_lines[start_i..end_i]
+        };
 
         let no_lhs_changes = hunk.novel_lhs.is_empty();
         let no_rhs_changes = hunk.novel_rhs.is_empty();
@@ -644,14 +738,28 @@ pub(crate) fn print(
                 *lhs_line_num,
                 &rhs_lines_with_novel,
             );
+            let lhs_num_style = line_num_style(
+                *lhs_line_num,
+                lhs_line_novel,
+                &lhs_line_styles,
+                moves,
+                Side::Left,
+            );
+            let rhs_num_style = line_num_style(
+                *rhs_line_num,
+                rhs_line_novel,
+                &rhs_line_styles,
+                moves,
+                Side::Right,
+            );
 
             let (display_lhs_line_num, display_rhs_line_num) = display_line_nums(
                 *lhs_line_num,
                 *rhs_line_num,
                 &source_dims,
                 display_options,
-                lhs_line_novel,
-                rhs_line_novel,
+                lhs_num_style,
+                rhs_num_style,
                 prev_lhs_line_num,
                 prev_rhs_line_num,
             );
@@ -663,41 +771,73 @@ pub(crate) fn print(
             if no_lhs_changes && !show_both {
                 match rhs_line_num {
                     Some(rhs_line_num) => {
+                        let banners =
+                            new_move_banners(*rhs_line_num, moves, Side::Right, &mut announced_rhs);
+                        let gutter_width = if same_lines {
+                            source_dims.rhs_line_nums_width
+                        } else {
+                            source_dims.lhs_line_nums_width + source_dims.rhs_line_nums_width
+                        };
+                        write_single_column_banners(out, &banners, gutter_width, display_options)?;
                         let rhs_line = &rhs_colored_lines[rhs_line_num.as_usize()];
                         if same_lines {
-                            print!("{}{}", display_rhs_line_num, rhs_line);
+                            write!(out, "{}{}", display_rhs_line_num, rhs_line)?;
                         } else {
-                            print!(
+                            write!(
+                                out,
                                 "{}{}{}",
                                 display_lhs_line_num, display_rhs_line_num, rhs_line
-                            );
+                            )?;
                         }
                     }
                     None => {
                         // We didn't have any changed RHS lines in the
                         // hunk, but we had some contextual lines that
                         // only occurred on the LHS (e.g. extra newlines).
-                        println!("{}{}", display_lhs_line_num, display_rhs_line_num);
+                        writeln!(out, "{}{}", display_lhs_line_num, display_rhs_line_num)?;
                     }
                 }
             } else if no_rhs_changes && !show_both {
                 match lhs_line_num {
                     Some(lhs_line_num) => {
+                        let banners =
+                            new_move_banners(*lhs_line_num, moves, Side::Left, &mut announced_lhs);
+                        let gutter_width = if same_lines {
+                            source_dims.lhs_line_nums_width
+                        } else {
+                            source_dims.lhs_line_nums_width + source_dims.rhs_line_nums_width
+                        };
+                        write_single_column_banners(out, &banners, gutter_width, display_options)?;
                         let lhs_line = &lhs_colored_lines[lhs_line_num.as_usize()];
                         if same_lines {
-                            print!("{}{}", display_lhs_line_num, lhs_line);
+                            write!(out, "{}{}", display_lhs_line_num, lhs_line)?;
                         } else {
-                            print!(
+                            write!(
+                                out,
                                 "{}{}{}",
                                 display_lhs_line_num, display_rhs_line_num, lhs_line
-                            );
+                            )?;
                         }
                     }
                     None => {
-                        println!("{}{}", display_lhs_line_num, display_rhs_line_num);
+                        writeln!(out, "{}{}", display_lhs_line_num, display_rhs_line_num)?;
                     }
                 }
             } else {
+                let lhs_banners = lhs_line_num
+                    .map(|l| new_move_banners(l, moves, Side::Left, &mut announced_lhs))
+                    .unwrap_or_default();
+                let rhs_banners = rhs_line_num
+                    .map(|l| new_move_banners(l, moves, Side::Right, &mut announced_rhs))
+                    .unwrap_or_default();
+                write_two_column_banners(
+                    out,
+                    &lhs_banners,
+                    &rhs_banners,
+                    &source_dims,
+                    display_options,
+                )?;
+
                 let lhs_line = match lhs_line_num {
                     Some(lhs_line_num) => split_and_apply(
                         lhs_lines[lhs_line_num.as_usize()],
@@ -738,9 +878,12 @@ pub(crate) fn print(
                             display_options.use_color,
                         );
                         if let Some(line_num) = lhs_line_num {
-                            s = apply_line_number_color(
+                            s = apply_line_number_style(
                                 &s,
-                                lhs_lines_with_novel.contains(line_num),
+                                lhs_line_styles
+                                    .get(line_num)
+                                    .copied()
+                                    .unwrap_or(LineNumberStyle::Unchanged),
                                 Side::Left,
                                 display_options,
                             );
@@ -759,9 +902,12 @@ pub(crate) fn print(
                             display_options.use_color,
                         );
                         if let Some(line_num) = rhs_line_num {
-                            s = apply_line_number_color(
+                            s = apply_line_number_style(
                                 &s,
-                                rhs_lines_with_novel.contains(line_num),
+                                rhs_line_styles
+                                    .get(line_num)
+                                    .copied()
+                                    .unwrap_or(LineNumberStyle::Unchanged),
                                 Side::Right,
                                 display_options,
                             );
@@ -769,7 +915,11 @@ pub(crate) fn print(
                         s
                     };
 
-                    println!("{}{}{}{}{}", lhs_num, lhs_line, SPACER, rhs_num, rhs_line);
+                    writeln!(
+                        out,
+                        "{}{}{}{}{}",
+                        lhs_num, lhs_line, SPACER, rhs_num, rhs_line
+                    )?;
                 }
             }
 
@@ -780,8 +930,167 @@ pub(crate) fn print(
                 prev_rhs_line_num = *rhs_line_num;
             }
         }
-        println!();
+        writeln!(out)?;
     }
+
+    Ok(())
+}
+
+fn line_num_style(
+    line_num: Option<LineNumber>,
+    is_novel: bool,
+    line_styles: &DftHashMap<LineNumber, LineNumberStyle>,
+    moves: &[MoveGroup],
+    side: Side,
+) -> LineNumberStyle {
+    if let Some(line_style) = line_num.and_then(|l| line_styles.get(&l)) {
+        return *line_style;
+    }
+    if !is_novel {
+        return LineNumberStyle::Unchanged;
+    }
+    let in_unedited_move =
+        line_num.is_some_and(|l| moves.iter().any(|g| !g.has_edits && g.contains(side, l)));
+    if in_unedited_move {
+        LineNumberStyle::Moved
+    } else {
+        LineNumberStyle::Novel
+    }
+}
+
+/// Banners for moves on `side` that contain `line_num` and have not
+/// been announced yet.
+fn new_move_banners(
+    line_num: LineNumber,
+    moves: &[MoveGroup],
+    side: Side,
+    announced: &mut DftHashSet<MoveId>,
+) -> Vec<String> {
+    let mut banners = vec![];
+    for g in moves {
+        if g.contains(side, line_num) && announced.insert(g.id) {
+            banners.push(style::format_move_banner(side, g));
+        }
+    }
+    banners
+}
+
+/// Split `s` into pieces of at most `max_width` display columns,
+/// preferring word boundaries (spaces) and falling back to character
+/// boundaries when a single word exceeds `max_width`. Always takes at
+/// least one char per piece.
+fn wrap_by_width(s: &str, max_width: usize) -> Vec<String> {
+    let mut pieces = vec![];
+    let mut current = String::new();
+    let mut current_width = 0;
+
+    let push_word =
+        |word: &str, pieces: &mut Vec<String>, current: &mut String, current_width: &mut usize| {
+            let word_width = word.width();
+            if current.is_empty() {
+                if word_width <= max_width {
+                    current.push_str(word);
+                    *current_width = word_width;
+                    return;
+                }
+            } else if *current_width + 1 + word_width <= max_width {
+                current.push(' ');
+                current.push_str(word);
+                *current_width += 1 + word_width;
+                return;
+            } else {
+                pieces.push(std::mem::take(current));
+                *current_width = 0;
+                if word_width <= max_width {
+                    current.push_str(word);
+                    *current_width = word_width;
+                    return;
+                }
+            }
+
+            // Word itself is wider than `max_width`; split by character.
+            for c in word.chars() {
+                let char_width = c.width().unwrap_or(0);
+                if !current.is_empty() && *current_width + char_width > max_width {
+                    pieces.push(std::mem::take(current));
+                    *current_width = 0;
+                }
+                current.push(c);
+                *current_width += char_width;
+            }
+        };
+
+    for word in s.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        push_word(word, &mut pieces, &mut current, &mut current_width);
+    }
+
+    if !current.is_empty() || pieces.is_empty() {
+        pieces.push(current);
+    }
+    pieces
+}
+
+fn write_single_column_banners<W: Write>(
+    out: &mut W,
+    banners: &[String],
+    gutter_width: usize,
+    display_options: &DisplayOptions,
+) -> io::Result<()> {
+    let gutter = " ".repeat(gutter_width);
+    let max_width = display_options.terminal_width.saturating_sub(gutter_width);
+    for banner in banners {
+        for piece in wrap_by_width(banner, max_width) {
+            writeln!(
+                out,
+                "{}{}",
+                gutter,
+                style::style_move_banner(&piece, display_options)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_two_column_banners<W: Write>(
+    out: &mut W,
+    lhs_banners: &[String],
+    rhs_banners: &[String],
+    source_dims: &SourceDimensions,
+    display_options: &DisplayOptions,
+) -> io::Result<()> {
+    let lhs_pieces: Vec<String> = lhs_banners
+        .iter()
+        .flat_map(|b| wrap_by_width(b, source_dims.lhs_content_display_width))
+        .collect();
+    let rhs_pieces: Vec<String> = rhs_banners
+        .iter()
+        .flat_map(|b| wrap_by_width(b, source_dims.rhs_content_display_width))
+        .collect();
+
+    for (lhs_piece, rhs_piece) in zip_pad_shorter(&lhs_pieces, &rhs_pieces) {
+        let mut line = " ".repeat(source_dims.lhs_line_nums_width);
+        let lhs_width = lhs_piece.as_ref().map_or(0, |p| p.width());
+        if let Some(lhs_piece) = &lhs_piece {
+            line.push_str(&style::style_move_banner(lhs_piece, display_options));
+        }
+        if let Some(rhs_piece) = rhs_piece {
+            line.push_str(
+                &" ".repeat(
+                    source_dims
+                        .lhs_content_display_width
+                        .saturating_sub(lhs_width),
+                ),
+            );
+            line.push_str(SPACER);
+            line.push_str(&" ".repeat(source_dims.rhs_line_nums_width));
+            line.push_str(&style::style_move_banner(&rhs_piece, display_options));
+        }
+        writeln!(out, "{}", line)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -914,6 +1223,348 @@ mod tests {
             "bar",
             &lhs_mps,
             &rhs_mps,
+            &[],
         );
+    }
+
+    const MOVED_RS: &str = "fn moved_function(values: &[i64]) -> i64 {
+    let mut total = 0;
+    for value in values {
+        total += value * 2 + 1;
+    }
+    total
+}
+";
+
+    const UNCHANGED_RS: &str = "fn first_unchanged(name: &str, count: usize) -> String {
+    let mut parts = Vec::new();
+    for index in 0..count {
+        parts.push(format!(\"{}-{}\", name, index));
+    }
+    let joined = parts.join(\",\");
+    joined.to_uppercase()
+}
+
+fn second_unchanged(items: &[u32]) -> Option<u32> {
+    let mut best = None;
+    for item in items {
+        if best.map_or(true, |b| *item > b) {
+            best = Some(*item);
+        }
+    }
+    best
+}
+";
+
+    const ALPHA_RS: &str = "fn alpha(input: &[u8]) -> usize {
+    let mut checksum = 0usize;
+    for byte in input {
+        checksum = checksum.wrapping_mul(31).wrapping_add(*byte as usize);
+    }
+    checksum % 65521
+}
+";
+
+    const BETA_RS: &str = "fn beta(words: &[&str]) -> Vec<String> {
+    let mut result = Vec::with_capacity(words.len());
+    for word in words {
+        let trimmed = word.trim().to_lowercase();
+        if !trimmed.is_empty() {
+            result.push(trimmed);
+        }
+    }
+    result
+}
+";
+
+    fn render_rs(
+        lhs: &str,
+        rhs: &str,
+        display_options: &DisplayOptions,
+    ) -> (String, Vec<MoveGroup>) {
+        let path = crate::options::FileArgument::NamedPath("test.rs".into());
+        let result = crate::diff_file_content(
+            "test.rs",
+            None,
+            &path,
+            &path,
+            lhs,
+            rhs,
+            display_options,
+            &crate::options::DiffOptions::default(),
+            &[],
+        );
+        let out = render(
+            &result.hunks,
+            display_options,
+            "test.rs",
+            None,
+            &result.file_format,
+            lhs,
+            rhs,
+            &result.lhs_positions,
+            &result.rhs_positions,
+            &result.moves,
+        );
+        (out, result.moves)
+    }
+
+    fn moved_down() -> (String, String) {
+        (
+            format!("{MOVED_RS}\n{UNCHANGED_RS}"),
+            format!("{UNCHANGED_RS}\n{MOVED_RS}"),
+        )
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut res = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                res.push(c);
+            }
+        }
+        res
+    }
+
+    fn banner_lines(out: &str) -> Vec<String> {
+        strip_ansi(out)
+            .lines()
+            .filter(|l| l.contains("↷") || l.contains("↶"))
+            .map(|l| l.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_single_column_move_banners() {
+        let (lhs, rhs) = moved_down();
+        let (out, moves) = render_rs(&lhs, &rhs, &DisplayOptions::default());
+        assert_eq!(moves.len(), 1, "{out}");
+
+        let lines: Vec<&str> = out.lines().collect();
+        let lhs_banner = lines
+            .iter()
+            .position(|l| l.trim_start() == "↷ moved to lines 20-26 (#1)")
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(lines[lhs_banner].starts_with("  "), "{out}");
+        assert!(lines[lhs_banner + 1].contains("fn moved_function"), "{out}");
+
+        let rhs_banner = lines
+            .iter()
+            .position(|l| l.trim_start() == "↶ moved from lines 1-7 (#1)")
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(lines[rhs_banner + 1].contains("fn moved_function"), "{out}");
+        assert_eq!(banner_lines(&out).len(), 2, "{out}");
+    }
+
+    #[test]
+    fn test_two_column_move_banners() {
+        let lhs = format!("{MOVED_RS}\n{UNCHANGED_RS}");
+        let rhs = format!(
+            "{}\n{MOVED_RS}",
+            UNCHANGED_RS.replace("count: usize", "limit: u64")
+        );
+        let (out, moves) = render_rs(&lhs, &rhs, &DisplayOptions::default());
+        assert_eq!(moves.len(), 1, "{out}");
+
+        let lines: Vec<&str> = out.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| l.contains("↷"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(lines[i], "   ↷ moved to lines 20-26 (#1)", "{out}");
+        assert!(lines[i + 1].starts_with(" 1 fn moved_function"), "{out}");
+        assert!(lines[i + 1].contains("  . "), "not two-column:\n{out}");
+        assert_eq!(banner_lines(&out).len(), 2, "{out}");
+    }
+
+    #[test]
+    fn test_swapped_functions_move_banners() {
+        let lhs = format!("{ALPHA_RS}\n{BETA_RS}");
+        let rhs = format!("{BETA_RS}\n{ALPHA_RS}");
+        let (out, moves) = render_rs(&lhs, &rhs, &DisplayOptions::default());
+        assert!(!moves.is_empty(), "{out}");
+
+        let banners = banner_lines(&out);
+        assert_eq!(banners.len(), moves.len() * 2, "{out}");
+        for line in &banners {
+            assert_eq!(line, line.trim_end(), "trailing whitespace: {line:?}");
+            assert!(line.starts_with(" "), "gutter must be blank: {line:?}");
+        }
+        for g in &moves {
+            let lhs_banner = style::format_move_banner(Side::Left, g);
+            let rhs_banner = style::format_move_banner(Side::Right, g);
+            assert!(out.contains(&lhs_banner), "{out}");
+            assert!(out.contains(&rhs_banner), "{out}");
+        }
+    }
+
+    #[test]
+    fn test_two_column_banner_row_layout() {
+        let source_dims = SourceDimensions::new(80, 1.into(), 1.into(), 1.into(), 1.into(), 30, 30);
+        let mut out = Vec::new();
+        write_two_column_banners(
+            &mut out,
+            &["↷ left".to_owned()],
+            &["↶ right".to_owned()],
+            &source_dims,
+            &DisplayOptions::default(),
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lhs_pad = " ".repeat(source_dims.lhs_content_display_width - "↷ left".width());
+        assert_eq!(out, format!("  ↷ left{lhs_pad}    ↶ right\n"));
+
+        let mut out = Vec::new();
+        write_two_column_banners(
+            &mut out,
+            &["↷ left".to_owned()],
+            &[],
+            &source_dims,
+            &DisplayOptions::default(),
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "  ↷ left\n");
+
+        let mut out = Vec::new();
+        write_two_column_banners(
+            &mut out,
+            &[],
+            &["↶ right".to_owned()],
+            &source_dims,
+            &DisplayOptions::default(),
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lhs_blank = " ".repeat(2 + source_dims.lhs_content_display_width);
+        assert_eq!(out, format!("{lhs_blank}    ↶ right\n"));
+    }
+
+    #[test]
+    fn test_move_banners_plain_without_color() {
+        let (lhs, rhs) = moved_down();
+        let (out, _) = render_rs(&lhs, &rhs, &DisplayOptions::default());
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.contains("↷ moved to lines 20-26 (#1)"), "{out}");
+    }
+
+    #[test]
+    fn test_move_banners_cyan_with_color() {
+        let (lhs, rhs) = moved_down();
+        let display_options = DisplayOptions {
+            use_color: true,
+            ..DisplayOptions::default()
+        };
+        let (out, moves) = render_rs(&lhs, &rhs, &display_options);
+        let banner = style::format_move_banner(Side::Left, &moves[0]);
+        let styled = style::style_move_banner(&banner, &display_options);
+        assert_ne!(styled, banner);
+        assert!(out.contains(&styled), "{out:?}");
+
+        let moved_line_num = style::apply_line_number_style(
+            &format_line_num_padded(0.into(), 3),
+            LineNumberStyle::Moved,
+            Side::Left,
+            &display_options,
+        );
+        assert!(out.contains(&moved_line_num), "{out:?}");
+    }
+
+    #[test]
+    fn test_move_banners_narrow_terminal() {
+        let cases = [moved_down(), {
+            (
+                format!("{ALPHA_RS}\n{BETA_RS}"),
+                format!("{BETA_RS}\n{ALPHA_RS}"),
+            )
+        }];
+        for width in [40, 60] {
+            for (lhs, rhs) in &cases {
+                let display_options = DisplayOptions {
+                    terminal_width: width,
+                    ..DisplayOptions::default()
+                };
+                let (out, moves) = render_rs(lhs, rhs, &display_options);
+                assert!(!moves.is_empty());
+                let banners = banner_lines(&out);
+                assert!(!banners.is_empty(), "{out}");
+                for line in banners {
+                    assert!(line.width() <= width, "{width}: {line:?}\n{out}");
+                }
+                let unwrapped: String = strip_ansi(&out).split_whitespace().collect();
+                for g in &moves {
+                    for side in [Side::Left, Side::Right] {
+                        let banner: String = style::format_move_banner(side, g)
+                            .split_whitespace()
+                            .collect();
+                        assert!(unwrapped.contains(&banner), "{width}: {banner}\n{out}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrap_by_width_tiny() {
+        assert_eq!(wrap_by_width("↷ ab", 0), vec!["↷", "a", "b"]);
+        assert_eq!(wrap_by_width("↷ abc", 3), vec!["↷", "abc"]);
+        assert_eq!(
+            wrap_by_width("↷ moved to lines 1-7, edited (#1)", 24),
+            vec!["↷ moved to lines 1-7,", "edited (#1)"]
+        );
+        assert_eq!(wrap_by_width("", 3), vec![""]);
+    }
+
+    #[test]
+    fn test_no_moves_output_unchanged_by_banners() {
+        let (lhs, rhs) = moved_down();
+        let display_options = DisplayOptions {
+            use_color: true,
+            ..DisplayOptions::default()
+        };
+        let path = crate::options::FileArgument::NamedPath("test.rs".into());
+        let diff_options = crate::options::DiffOptions {
+            detect_moves: false,
+            ..crate::options::DiffOptions::default()
+        };
+        let result = crate::diff_file_content(
+            "test.rs",
+            None,
+            &path,
+            &path,
+            &lhs,
+            &rhs,
+            &display_options,
+            &diff_options,
+            &[],
+        );
+        assert!(result.moves.is_empty());
+        let out = render(
+            &result.hunks,
+            &display_options,
+            "test.rs",
+            None,
+            &result.file_format,
+            &lhs,
+            &rhs,
+            &result.lhs_positions,
+            &result.rhs_positions,
+            &result.moves,
+        );
+        assert!(!strip_ansi(&out).contains("moved to"), "{out}");
+        let novel_line_num = apply_line_number_style(
+            &format_line_num_padded(0.into(), 3),
+            LineNumberStyle::Novel,
+            Side::Left,
+            &display_options,
+        );
+        assert!(out.contains(&novel_line_num), "{out:?}");
     }
 }

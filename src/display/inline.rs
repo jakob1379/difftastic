@@ -1,11 +1,15 @@
 //! Inline, or "unified" diff display.
 
+use line_numbers::LineNumber;
+
 use crate::constants::Side;
+use crate::diff::moves::{MoveGroup, MoveId};
 use crate::display::context::{
     calculate_after_context, calculate_before_context, opposite_positions,
 };
 use crate::display::hunks::{extract_lines, Hunk};
-use crate::display::style::{self, apply_colors, apply_line_number_color};
+use crate::display::style::{self, apply_colors, apply_line_number_color, LineNumberStyle};
+use crate::hash::{DftHashMap, DftHashSet};
 use crate::lines::{format_line_num, format_line_num_padded, split_on_newlines, MaxLine};
 use crate::options::DisplayOptions;
 use crate::parse::syntax::MatchedPos;
@@ -21,6 +25,7 @@ pub(crate) fn print(
     display_path: &str,
     extra_info: &Option<String>,
     file_format: &FileFormat,
+    moves: &[MoveGroup],
 ) {
     let (lhs_colored_lines, rhs_colored_lines) = if display_options.use_color {
         (
@@ -70,6 +75,11 @@ pub(crate) fn print(
     let lhs_line_nums_width = format_line_num(lhs_max_line).len();
     let rhs_line_nums_width = format_line_num(rhs_max_line).len();
 
+    let lhs_line_styles = style::line_number_styles(lhs_mps);
+    let rhs_line_styles = style::line_number_styles(rhs_mps);
+    let mut announced_lhs: DftHashSet<MoveId> = DftHashSet::default();
+    let mut announced_rhs: DftHashSet<MoveId> = DftHashSet::default();
+
     for (i, hunk) in hunks.iter().enumerate() {
         println!(
             "{}",
@@ -117,12 +127,26 @@ pub(crate) fn print(
 
         for (lhs_line, _) in &hunk_lines {
             if let Some(lhs_line) = lhs_line {
-                let is_novel = hunk.novel_lhs.contains(lhs_line);
+                for banner in move_banners(
+                    moves,
+                    *lhs_line,
+                    Side::Left,
+                    &mut announced_lhs,
+                    lhs_line_nums_width,
+                    display_options,
+                ) {
+                    println!("{}", banner);
+                }
+                let line_style = hunk_line_style(
+                    *lhs_line,
+                    hunk.novel_lhs.contains(lhs_line),
+                    &lhs_line_styles,
+                );
                 print!(
                     "{}   {}",
-                    apply_line_number_color(
+                    style::apply_line_number_style(
                         &format_line_num_padded(*lhs_line, lhs_line_nums_width),
-                        is_novel,
+                        line_style,
                         Side::Left,
                         display_options,
                     ),
@@ -132,12 +156,26 @@ pub(crate) fn print(
         }
         for (_, rhs_line) in &hunk_lines {
             if let Some(rhs_line) = rhs_line {
-                let is_novel = hunk.novel_rhs.contains(rhs_line);
+                for banner in move_banners(
+                    moves,
+                    *rhs_line,
+                    Side::Right,
+                    &mut announced_rhs,
+                    rhs_line_nums_width,
+                    display_options,
+                ) {
+                    println!("{}", banner);
+                }
+                let line_style = hunk_line_style(
+                    *rhs_line,
+                    hunk.novel_rhs.contains(rhs_line),
+                    &rhs_line_styles,
+                );
                 print!(
                     "   {}{}",
-                    apply_line_number_color(
+                    style::apply_line_number_style(
                         &format_line_num_padded(*rhs_line, rhs_line_nums_width),
-                        is_novel,
+                        line_style,
                         Side::Right,
                         display_options,
                     ),
@@ -161,5 +199,168 @@ pub(crate) fn print(
             }
         }
         println!();
+    }
+}
+
+fn hunk_line_style(
+    line: LineNumber,
+    is_novel: bool,
+    line_styles: &DftHashMap<LineNumber, LineNumberStyle>,
+) -> LineNumberStyle {
+    if !is_novel {
+        LineNumberStyle::Unchanged
+    } else {
+        line_styles
+            .get(&line)
+            .copied()
+            .unwrap_or(LineNumberStyle::Novel)
+    }
+}
+
+/// Banners for move groups starting at `line` that haven't been
+/// announced yet, indented to the code column.
+fn move_banners(
+    moves: &[MoveGroup],
+    line: LineNumber,
+    side: Side,
+    announced: &mut DftHashSet<MoveId>,
+    line_nums_width: usize,
+    display_options: &DisplayOptions,
+) -> Vec<String> {
+    let padding = " ".repeat(line_nums_width + 3);
+    let mut banners = vec![];
+    for g in moves {
+        if g.contains(side, line) && announced.insert(g.id) {
+            banners.push(format!(
+                "{}{}",
+                padding,
+                style::style_move_banner(&style::format_move_banner(side, g), display_options)
+            ));
+        }
+    }
+    banners
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group() -> MoveGroup {
+        MoveGroup {
+            id: 1,
+            lhs_start: 0.into(),
+            lhs_end: 2.into(),
+            rhs_start: 9.into(),
+            rhs_end: 11.into(),
+            has_edits: false,
+            matched_nodes: 10,
+        }
+    }
+
+    #[test]
+    fn test_move_banner_aligned_with_code() {
+        let display_options = DisplayOptions::default();
+        let moves = [group()];
+        let mut announced = DftHashSet::default();
+
+        let width = format_line_num(12.into()).len();
+        let banners = move_banners(
+            &moves,
+            9.into(),
+            Side::Right,
+            &mut announced,
+            width,
+            &display_options,
+        );
+        let code_line = format!(
+            "   {}{}",
+            format_line_num_padded(10.into(), width),
+            "fn foo() {}"
+        );
+
+        assert_eq!(
+            banners,
+            vec!["      ↶ moved from lines 1-3 (#1)".to_owned()]
+        );
+        assert_eq!(banners[0].find('↶'), code_line.find('f'));
+    }
+
+    #[test]
+    fn test_move_banner_announced_once_per_side() {
+        let display_options = DisplayOptions::default();
+        let moves = [group()];
+        let mut announced = DftHashSet::default();
+
+        let first = move_banners(
+            &moves,
+            0.into(),
+            Side::Left,
+            &mut announced,
+            2,
+            &display_options,
+        );
+        let second = move_banners(
+            &moves,
+            1.into(),
+            Side::Left,
+            &mut announced,
+            2,
+            &display_options,
+        );
+        let outside = move_banners(
+            &moves,
+            5.into(),
+            Side::Left,
+            &mut DftHashSet::default(),
+            2,
+            &display_options,
+        );
+
+        assert_eq!(first, vec!["     ↷ moved to lines 10-12 (#1)".to_owned()]);
+        assert!(second.is_empty());
+        assert!(outside.is_empty());
+    }
+
+    #[test]
+    fn test_move_banner_color() {
+        let moves = [group()];
+        let never = DisplayOptions::default();
+        let always = DisplayOptions {
+            use_color: true,
+            ..DisplayOptions::default()
+        };
+
+        let plain = move_banners(
+            &moves,
+            0.into(),
+            Side::Left,
+            &mut DftHashSet::default(),
+            2,
+            &never,
+        );
+        let colored = move_banners(
+            &moves,
+            0.into(),
+            Side::Left,
+            &mut DftHashSet::default(),
+            2,
+            &always,
+        );
+
+        assert!(!plain[0].contains('\x1b'));
+        assert!(colored[0].starts_with("     \x1b["));
+        assert!(colored[0].contains("↷ moved to lines 10-12 (#1)"));
+    }
+
+    #[test]
+    fn test_hunk_line_style() {
+        let mut line_styles = DftHashMap::default();
+        line_styles.insert(LineNumber(1), LineNumberStyle::Moved);
+        line_styles.insert(LineNumber(2), LineNumberStyle::Novel);
+
+        let style_of = |line: u32, is_novel| hunk_line_style(line.into(), is_novel, &line_styles);
+        assert_eq!(style_of(1, false), LineNumberStyle::Unchanged);
+        assert_eq!(style_of(1, true), LineNumberStyle::Moved);
+        assert_eq!(style_of(2, true), LineNumberStyle::Novel);
     }
 }
