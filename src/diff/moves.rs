@@ -93,6 +93,34 @@ const MODIFIERS: &[&str] = &[
     "in",
 ];
 
+/// Bottom-up significance summary for a subtree, matching `atoms_are_significant(_, 1)`.
+#[derive(Clone, Copy, Default)]
+struct SigStats {
+    meaningful: usize,
+    strong: usize,
+    lines: Option<(u32, u32)>,
+    comment_chars: usize,
+    comment_lines: Option<(u32, u32)>,
+}
+
+impl SigStats {
+    fn merge(&mut self, other: Self) {
+        self.meaningful += other.meaningful;
+        self.strong += other.strong;
+        self.lines = merge_lines(self.lines, other.lines);
+        self.comment_chars += other.comment_chars;
+        self.comment_lines = merge_lines(self.comment_lines, other.comment_lines);
+    }
+
+    fn is_significant(self) -> bool {
+        if self.meaningful == 0 {
+            return self.comment_lines.is_some_and(|(s, e)| s < e) && self.comment_chars >= 20;
+        }
+        let multi_line = self.lines.is_some_and(|(s, e)| s < e);
+        self.strong >= 1 && ((multi_line && self.meaningful >= 2) || self.meaningful >= 4)
+    }
+}
+
 /// Pre-order index of every node on one side, with per-subtree data.
 struct SideIndex<'a> {
     nodes: Vec<&'a Syntax<'a>>,
@@ -102,6 +130,12 @@ struct SideIndex<'a> {
     size: Vec<usize>,
     /// Number of non-ignorable novel nodes in each subtree.
     novel: Vec<usize>,
+    /// Number of unchanged non-ignorable, non-punctuation atoms in each subtree.
+    unchanged_atoms: Vec<usize>,
+    /// Total number of spans belonging to unchanged non-ignorable nodes in each subtree.
+    unchanged_spans: Vec<usize>,
+    /// Precomputed `is_significant(&[node])` for each subtree.
+    significant: Vec<bool>,
     /// Is the node matched to an identical node on the other side?
     identical: Vec<bool>,
     lines: Vec<Option<(u32, u32)>>,
@@ -119,6 +153,9 @@ impl<'a> SideIndex<'a> {
             end: vec![],
             size: vec![],
             novel: vec![],
+            unchanged_atoms: vec![],
+            unchanged_spans: vec![],
+            significant: vec![],
             identical: vec![],
             lines: vec![],
             idx: DftHashMap::default(),
@@ -134,22 +171,30 @@ impl<'a> SideIndex<'a> {
         ix
     }
 
-    fn visit(&mut self, node: &'a Syntax<'a>, change_map: &ChangeMap<'a>) {
+    fn visit(&mut self, node: &'a Syntax<'a>, change_map: &ChangeMap<'a>) -> SigStats {
         let i = self.nodes.len();
         self.nodes.push(node);
         self.end.push(0);
         self.size.push(0);
         self.novel.push(0);
+        self.unchanged_atoms.push(0);
+        self.unchanged_spans.push(0);
+        self.significant.push(false);
         self.lines.push(None);
         self.idx.insert(node.id(), i);
 
         let counts = !is_ignorable(node);
         let mut size = usize::from(counts);
+        let ck = change_map.get(node);
+        let is_unchanged = matches!(ck, Some(ChangeKind::Unchanged(_)));
         self.identical.push(matches!(
-            change_map.get(node),
+            ck,
             Some(ChangeKind::Unchanged(opposite)) if opposite.content_id() == node.content_id()
         ));
-        let mut novel = usize::from(counts && change_map.get(node) == Some(ChangeKind::Novel));
+        let mut novel = usize::from(counts && ck == Some(ChangeKind::Novel));
+        let mut unchanged_atoms = 0;
+        let mut unchanged_spans = 0;
+        let mut sig = SigStats::default();
         let mut lines = None;
 
         match node {
@@ -159,22 +204,58 @@ impl<'a> SideIndex<'a> {
                 close_position,
                 ..
             } => {
+                if is_unchanged {
+                    unchanged_spans += open_position.len() + close_position.len();
+                }
                 for span in open_position.iter().chain(close_position) {
                     lines = merge_lines(lines, Some((span.line.0, span.line.0)));
                     self.occupied.push(span.line.0);
                 }
                 for child in children {
                     let ci = self.nodes.len();
-                    self.visit(child, change_map);
+                    let child_sig = self.visit(child, change_map);
                     size += self.size[ci];
                     novel += self.novel[ci];
+                    unchanged_atoms += self.unchanged_atoms[ci];
+                    unchanged_spans += self.unchanged_spans[ci];
+                    sig.merge(child_sig);
                     lines = merge_lines(lines, self.lines[ci]);
                 }
             }
-            Syntax::Atom { position, .. } => {
+            Syntax::Atom {
+                position,
+                content,
+                kind,
+                ..
+            } => {
+                if is_unchanged && *kind != AtomKind::CanIgnore {
+                    unchanged_spans += position.len();
+                    if !is_punctuation(content) {
+                        unchanged_atoms += 1;
+                    }
+                }
+                let mut atom_lines = None;
                 for span in position {
-                    lines = merge_lines(lines, Some((span.line.0, span.line.0)));
+                    atom_lines = merge_lines(atom_lines, Some((span.line.0, span.line.0)));
                     self.occupied.push(span.line.0);
+                }
+                lines = atom_lines;
+                match kind {
+                    AtomKind::Comment => {
+                        sig.comment_chars = content.chars().filter(|c| !c.is_whitespace()).count();
+                        sig.comment_lines = atom_lines;
+                    }
+                    AtomKind::CanIgnore | AtomKind::TreeSitterError => {}
+                    _ if is_punctuation(content) => {}
+                    AtomKind::Keyword => {
+                        sig.meaningful = 1;
+                        sig.lines = atom_lines;
+                    }
+                    AtomKind::Normal | AtomKind::Type | AtomKind::String(_) => {
+                        sig.meaningful = 1;
+                        sig.strong = 1;
+                        sig.lines = atom_lines;
+                    }
                 }
             }
         }
@@ -182,7 +263,11 @@ impl<'a> SideIndex<'a> {
         self.end[i] = self.nodes.len();
         self.size[i] = size;
         self.novel[i] = novel;
+        self.unchanged_atoms[i] = unchanged_atoms;
+        self.unchanged_spans[i] = unchanged_spans;
+        self.significant[i] = sig.is_significant();
         self.lines[i] = lines;
+        sig
     }
 
     fn of(&self, node: &Syntax<'a>) -> usize {
@@ -595,24 +680,8 @@ impl<'a> Matcher<'a> {
     /// an unchanged `fn`/`if` container that merely had a child block moved
     /// into or out of it).
     fn is_unchanged_container(ix: &SideIndex<'a>, i: usize, change_map: &ChangeMap<'a>) -> bool {
-        if !matches!(change_map.get(ix.nodes[i]), Some(ChangeKind::Unchanged(_))) {
-            return false;
-        }
-        let mut unchanged_atoms = 0usize;
-        for &node in &ix.nodes[i + 1..ix.end[i]] {
-            if let Syntax::Atom { kind, content, .. } = node {
-                if *kind != AtomKind::CanIgnore
-                    && !is_punctuation(content)
-                    && matches!(change_map.get(node), Some(ChangeKind::Unchanged(_)))
-                {
-                    unchanged_atoms += 1;
-                    if unchanged_atoms >= 2 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        matches!(change_map.get(ix.nodes[i]), Some(ChangeKind::Unchanged(_)))
+            && ix.unchanged_atoms[i] >= 2
     }
 
     /// Step 2: moved code with edits. Score candidate pairs with an
@@ -672,36 +741,33 @@ impl<'a> Matcher<'a> {
             let mut work = 0;
             let mut res = vec![];
             for i in Self::candidates(ix, false) {
-                if !matches!(ix.nodes[i], Syntax::List { .. }) || ix.owner[i].is_some() {
-                    continue;
-                }
-                work += ix.end[i] - i;
-                if work > MAX_BAG_WORK {
-                    break;
-                }
-                if Self::is_unchanged_container(ix, i, change_map)
-                    || !is_significant(&[ix.nodes[i]])
+                // Every rejection filter below is O(1) using precomputed
+                // `SideIndex` metadata, so skipped candidates neither walk
+                // subtrees nor consume `MAX_BAG_WORK`.
+                if !matches!(ix.nodes[i], Syntax::List { .. })
+                    || ix.owner[i].is_some()
+                    || Self::is_unchanged_container(ix, i, change_map)
+                    || !ix.significant[i]
                 {
                     continue;
                 }
                 // Skip single-line inline sub-expressions inside an otherwise
                 // unchanged line (e.g. a call argument replaced by a helper):
                 // line-level move banners above such lines mislead readers.
-                // Only count unchanged tokens *outside* this candidate so a
-                // moved one-line block with a scattered unchanged descendant
-                // is still eligible.
+                // When `start == end`, all spans inside `i` lie on line
+                // `start`, so `ix.unchanged_spans[i]` is the exact count of
+                // unchanged spans inside this candidate.
                 if let Some((start, end)) = ix.lines[i] {
                     if start == end {
                         let total_on_line = side_unchanged_counts.get(&start).copied().unwrap_or(0);
-                        if total_on_line > 0 {
-                            let mut inside_counts = DftHashMap::default();
-                            count_unchanged_spans(&ix.nodes[i..ix.end[i]], &mut inside_counts);
-                            let inside_on_line = inside_counts.get(&start).copied().unwrap_or(0);
-                            if total_on_line > inside_on_line {
-                                continue;
-                            }
+                        if total_on_line > ix.unchanged_spans[i] {
+                            continue;
                         }
                     }
+                }
+                work += ix.end[i] - i;
+                if work > MAX_BAG_WORK {
+                    break;
                 }
                 let mut bag: DftHashMap<ContentId, u32> = DftHashMap::default();
                 for node in &ix.nodes[i + 1..ix.end[i]] {
