@@ -10,9 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::constants::Side;
 use crate::diff::moves::{MoveGroup, MoveId};
 use crate::display::context::all_matched_lines_filled;
-use crate::display::hunks::{
-    matched_lines_indexes_for_hunk, try_matched_lines_indexes_for_hunk, Hunk,
-};
+use crate::display::hunks::{matched_lines_indexes_for_hunk, Hunk};
 use crate::display::style::{
     self, apply_colors, apply_line_number_style, color_positions, novel_style, replace_tabs,
     split_and_apply, width_respecting_tabs, BackgroundColor, LineNumberStyle,
@@ -639,38 +637,24 @@ fn render_to<W: Write>(
 
     let matched_lines = all_matched_lines_filled(lhs_mps, rhs_mps, &lhs_lines, &rhs_lines);
     let full_matched_lines = &matched_lines[..];
+    let matched_lines_index =
+        MatchedLinesIndex::new(full_matched_lines, lhs_lines.len(), rhs_lines.len());
     let mut matched_lines_offset = 0;
 
     let mut lhs_max_visible_line = 1.into();
     let mut rhs_max_visible_line = 1.into();
+    let num_ctx = display_options.num_context_lines as usize;
 
     for hunk in hunks {
-        let (start_i, end_i) = matched_lines_indexes_for_hunk(
-            full_matched_lines,
-            hunk,
-            display_options.num_context_lines as usize,
-        );
-        let aligned_lines = &full_matched_lines[start_i..end_i];
-
-        let mut hunk_lhs_max = None;
-        let mut hunk_rhs_max = None;
-        for (lhs_line_num, rhs_line_num) in aligned_lines.iter().rev() {
-            if hunk_lhs_max.is_none() {
-                if let Some(lhs_line_num) = *lhs_line_num {
-                    hunk_lhs_max = Some(lhs_line_num);
-                    lhs_max_visible_line = max(lhs_max_visible_line, lhs_line_num);
-                }
-            }
-            if hunk_rhs_max.is_none() {
-                if let Some(rhs_line_num) = *rhs_line_num {
-                    hunk_rhs_max = Some(rhs_line_num);
-                    rhs_max_visible_line = max(rhs_max_visible_line, rhs_line_num);
-                }
-            }
-
-            if hunk_lhs_max.is_some() && hunk_rhs_max.is_some() {
-                break;
-            }
+        let (start_i, end_i) = matched_lines_index
+            .hunk_bounds(hunk, num_ctx)
+            .unwrap_or_else(|| matched_lines_indexes_for_hunk(full_matched_lines, hunk, num_ctx));
+        let (hunk_lhs_max, hunk_rhs_max) = matched_lines_index.last_lines_in_range(start_i, end_i);
+        if let Some(lhs_line_num) = hunk_lhs_max {
+            lhs_max_visible_line = max(lhs_max_visible_line, lhs_line_num);
+        }
+        if let Some(rhs_line_num) = hunk_rhs_max {
+            rhs_max_visible_line = max(rhs_max_visible_line, rhs_line_num);
         }
     }
 
@@ -710,24 +694,29 @@ fn render_to<W: Write>(
             )
         )?;
 
-        // Try searching from `matched_lines_offset` first (fast path on large
-        // in-order textual diffs), falling back to the full slice if hunks are
-        // out of monotonic alignment order (e.g. due to moved code).
-        let num_ctx = display_options.num_context_lines as usize;
-        let aligned_lines = if let Some((start_i, end_i)) = try_matched_lines_indexes_for_hunk(
-            &full_matched_lines[matched_lines_offset..],
-            hunk,
-            num_ctx,
-        ) {
-            let slice =
-                &full_matched_lines[matched_lines_offset + start_i..matched_lines_offset + end_i];
-            matched_lines_offset += start_i;
-            slice
-        } else {
-            let (start_i, end_i) =
-                matched_lines_indexes_for_hunk(full_matched_lines, hunk, num_ctx);
-            &full_matched_lines[start_i..end_i]
-        };
+        // Resolve hunk bounds in O(|hunk|) via `matched_lines_index`, clamping
+        // `start_i` to `matched_lines_offset` when hunks advance monotonically
+        // and falling back to full-slice bounds when hunks are out of order
+        // (e.g. due to moved code).
+        let aligned_lines =
+            if let Some((raw_start, raw_end)) = matched_lines_index.hunk_raw_bounds(hunk) {
+                let end_i = min(
+                    (raw_end + 1).saturating_add(num_ctx),
+                    full_matched_lines.len(),
+                );
+                if raw_start >= matched_lines_offset {
+                    let start_i = max(raw_start.saturating_sub(num_ctx), matched_lines_offset);
+                    matched_lines_offset = start_i;
+                    &full_matched_lines[start_i..end_i]
+                } else {
+                    let start_i = raw_start.saturating_sub(num_ctx);
+                    &full_matched_lines[start_i..end_i]
+                }
+            } else {
+                let (start_i, end_i) =
+                    matched_lines_indexes_for_hunk(full_matched_lines, hunk, num_ctx);
+                &full_matched_lines[start_i..end_i]
+            };
 
         let no_lhs_changes = hunk.novel_lhs.is_empty();
         let no_rhs_changes = hunk.novel_rhs.is_empty();
@@ -942,6 +931,136 @@ fn render_to<W: Write>(
     }
 
     Ok(())
+}
+
+/// Single-pass O(N) index over `all_matched_lines_filled` so hunk bounds and
+/// per-hunk last visible line numbers are resolved without re-scanning the
+/// alignment vector for every hunk.
+struct MatchedLinesIndex {
+    len: usize,
+    lhs_first_row: Vec<Option<usize>>,
+    lhs_last_row: Vec<Option<usize>>,
+    rhs_first_row: Vec<Option<usize>>,
+    rhs_last_row: Vec<Option<usize>>,
+    prev_lhs: Vec<Option<(usize, LineNumber)>>,
+    prev_rhs: Vec<Option<(usize, LineNumber)>>,
+}
+
+impl MatchedLinesIndex {
+    fn new(
+        matched_lines: &[(Option<LineNumber>, Option<LineNumber>)],
+        lhs_len: usize,
+        rhs_len: usize,
+    ) -> Self {
+        let mut lhs_first_row = vec![None; lhs_len];
+        let mut lhs_last_row = vec![None; lhs_len];
+        let mut rhs_first_row = vec![None; rhs_len];
+        let mut rhs_last_row = vec![None; rhs_len];
+        let mut prev_lhs = Vec::with_capacity(matched_lines.len());
+        let mut prev_rhs = Vec::with_capacity(matched_lines.len());
+
+        let mut last_lhs: Option<(usize, LineNumber)> = None;
+        let mut last_rhs: Option<(usize, LineNumber)> = None;
+
+        for (i, &(lhs_line, rhs_line)) in matched_lines.iter().enumerate() {
+            if let Some(line) = lhs_line {
+                let idx = line.as_usize();
+                if idx >= lhs_first_row.len() {
+                    lhs_first_row.resize(idx + 1, None);
+                    lhs_last_row.resize(idx + 1, None);
+                }
+                if lhs_first_row[idx].is_none() {
+                    lhs_first_row[idx] = Some(i);
+                }
+                lhs_last_row[idx] = Some(i);
+                last_lhs = Some((i, line));
+            }
+            if let Some(line) = rhs_line {
+                let idx = line.as_usize();
+                if idx >= rhs_first_row.len() {
+                    rhs_first_row.resize(idx + 1, None);
+                    rhs_last_row.resize(idx + 1, None);
+                }
+                if rhs_first_row[idx].is_none() {
+                    rhs_first_row[idx] = Some(i);
+                }
+                rhs_last_row[idx] = Some(i);
+                last_rhs = Some((i, line));
+            }
+            prev_lhs.push(last_lhs);
+            prev_rhs.push(last_rhs);
+        }
+
+        Self {
+            len: matched_lines.len(),
+            lhs_first_row,
+            lhs_last_row,
+            rhs_first_row,
+            rhs_last_row,
+            prev_lhs,
+            prev_rhs,
+        }
+    }
+
+    /// Return the inclusive `(raw_start, raw_end)` row indexes for `hunk`
+    /// before context expansion, matching `matched_lines_indexes_for_hunk`.
+    fn hunk_raw_bounds(&self, hunk: &Hunk) -> Option<(usize, usize)> {
+        let min_lhs = hunk.novel_lhs.iter().min().copied();
+        let max_lhs = hunk.novel_lhs.iter().max().copied();
+        let min_rhs = hunk.novel_rhs.iter().min().copied();
+        let max_rhs = hunk.novel_rhs.iter().max().copied();
+
+        let lhs_start =
+            min_lhs.and_then(|l| self.lhs_first_row.get(l.as_usize()).copied().flatten());
+        let rhs_start =
+            min_rhs.and_then(|r| self.rhs_first_row.get(r.as_usize()).copied().flatten());
+        let raw_start = match (lhs_start, rhs_start) {
+            (Some(a), Some(b)) => min(a, b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+
+        let lhs_end = max_lhs.and_then(|l| self.lhs_last_row.get(l.as_usize()).copied().flatten());
+        let rhs_end = max_rhs.and_then(|r| self.rhs_last_row.get(r.as_usize()).copied().flatten());
+        let raw_end = match (lhs_end, rhs_end) {
+            (Some(a), Some(b)) => max(a, b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+
+        if raw_start > raw_end {
+            return None;
+        }
+        Some((raw_start, raw_end))
+    }
+
+    fn hunk_bounds(&self, hunk: &Hunk, num_context_lines: usize) -> Option<(usize, usize)> {
+        let (raw_start, raw_end) = self.hunk_raw_bounds(hunk)?;
+        let start_i = raw_start.saturating_sub(num_context_lines);
+        let end_i = min((raw_end + 1).saturating_add(num_context_lines), self.len);
+        Some((start_i, end_i))
+    }
+
+    /// Return the last non-`None` LHS and RHS line numbers within `start_i..end_i`.
+    fn last_lines_in_range(
+        &self,
+        start_i: usize,
+        end_i: usize,
+    ) -> (Option<LineNumber>, Option<LineNumber>) {
+        if end_i <= start_i || end_i > self.len {
+            return (None, None);
+        }
+        let last = end_i - 1;
+        let lhs = self.prev_lhs[last]
+            .filter(|&(row, _)| row >= start_i)
+            .map(|(_, line)| line);
+        let rhs = self.prev_rhs[last]
+            .filter(|&(row, _)| row >= start_i)
+            .map(|(_, line)| line);
+        (lhs, rhs)
+    }
 }
 
 fn line_num_style(
@@ -1574,5 +1693,52 @@ fn second_unchanged(items: &[u32]) -> Option<u32> {
             &display_options,
         );
         assert!(out.contains(&novel_line_num), "{out:?}");
+    }
+
+    #[test]
+    fn test_matched_lines_index_matches_linear_scan() {
+        let matched_lines: Vec<(Option<LineNumber>, Option<LineNumber>)> = vec![
+            (Some(0.into()), Some(0.into())),
+            (Some(1.into()), None),
+            (Some(2.into()), None),
+            (None, Some(1.into())),
+            (Some(3.into()), Some(2.into())),
+            (None, Some(3.into())),
+            (Some(4.into()), Some(4.into())),
+        ];
+        let index = MatchedLinesIndex::new(&matched_lines, 5, 5);
+
+        let hunks = [
+            Hunk {
+                novel_lhs: [1.into(), 2.into()].into_iter().collect(),
+                novel_rhs: DftHashSet::default(),
+                lines: vec![],
+            },
+            Hunk {
+                novel_lhs: DftHashSet::default(),
+                novel_rhs: [3.into()].into_iter().collect(),
+                lines: vec![],
+            },
+            Hunk {
+                novel_lhs: [0.into(), 4.into()].into_iter().collect(),
+                novel_rhs: [1.into()].into_iter().collect(),
+                lines: vec![],
+            },
+        ];
+
+        for num_ctx in 0..=3 {
+            for hunk in &hunks {
+                let expected = matched_lines_indexes_for_hunk(&matched_lines, hunk, num_ctx);
+                assert_eq!(index.hunk_bounds(hunk, num_ctx), Some(expected));
+
+                let slice = &matched_lines[expected.0..expected.1];
+                let expected_lhs = slice.iter().rev().find_map(|(l, _)| *l);
+                let expected_rhs = slice.iter().rev().find_map(|(_, r)| *r);
+                assert_eq!(
+                    index.last_lines_in_range(expected.0, expected.1),
+                    (expected_lhs, expected_rhs)
+                );
+            }
+        }
     }
 }
